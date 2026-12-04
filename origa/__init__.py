@@ -11,7 +11,7 @@
 bl_info = {
     "name": "Origa",
     "author": "Kingsley Mkpandiok",
-    "version": (0, 8, 0),
+    "version": (0, 8, 1),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Origa  |  Add > Mesh > Paper Sheet",
     "description": "Turn a plane mesh into paper: fold, roll, curl, arch, wave, crumple. Made for money: banknote sizes, flying & rolled cash, Money Rain",
@@ -1863,6 +1863,47 @@ class ORIGA_OT_group_split(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ORIGA_OT_make_editable(bpy.types.Operator):
+    bl_idname = "origa.make_editable"
+    bl_label = "Make Editable"
+    bl_description = ("Bring frozen Origa copies (from a pile, fill or packed layout made with an older version) "
+                      "back to life. All copies that share a shape become one editable group")
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        picked = [o for o in context.selected_objects
+                  if o.type == "MESH" and not o.origa.is_paper and o.origa.bend_len > 0]
+        if not picked:
+            self.report({"ERROR"}, "Select a frozen Origa sheet")
+            return {"CANCELLED"}
+        # everything in the same pile / layout as the picked sheets comes along
+        for o in list(picked):
+            for c in o.users_collection:
+                picked += [x for x in c.objects if x.type == "MESH" and not x.origa.is_paper
+                           and x.origa.bend_len > 0 and x.parent is None and x not in picked]
+        meshes = {o.data for o in picked}
+        g = _new_group_id()
+        frame = context.scene.frame_current
+        n = 0
+        for me in meshes:
+            users = [o for o in bpy.data.objects
+                     if o.type == "MESH" and o.data == me and not o.origa.is_paper and o.parent is None]
+            if not users:
+                continue
+            src = users[0]
+            for ch in list(src.children):
+                bpy.data.objects.remove(ch)
+            _set_many(src.origa, dict(is_paper=True, is_member=False, group=g, pile_src="", band_name=""))
+            build_sheet(src, frame)
+            for m in users[1:]:
+                _set_many(m.origa, dict(is_paper=True, is_member=True, group=g, pile_src=src.name,
+                                        band_name="", flutter=False))
+                _sync_children(m, src)
+            n += len(users)
+        self.report({"INFO"}, f"{n} sheets are editable again, as one group")
+        return {"FINISHED"}
+
+
 class ORIGA_OT_pile(bpy.types.Operator):
     bl_idname = "origa.make_pile"
     bl_label = "Make Pile"
@@ -2236,7 +2277,12 @@ class ORIGA_PT_panel(bpy.types.Panel):
             return
         p = obj.origa
         if not p.is_paper:
-            lay.operator("origa.make_paper", icon="MESH_PLANE")
+            if p.bend_len > 0:
+                b = lay.box()
+                b.label(text="This Origa sheet is frozen", icon="FREEZE")
+                b.operator("origa.make_editable", icon="FILE_REFRESH")
+            else:
+                lay.operator("origa.make_paper", icon="MESH_PLANE")
             return
         if p.is_member:
             g = p.group
@@ -2644,7 +2690,7 @@ def _lock_for_render(scene):
 
 classes = (OrigaProps, ORIGA_OT_add, ORIGA_OT_preset, ORIGA_OT_make_paper,
            ORIGA_OT_texture, ORIGA_OT_rain, ORIGA_OT_freeze,
-           ORIGA_OT_step_shape, ORIGA_OT_randomize, ORIGA_OT_group_select, ORIGA_OT_group_split, ORIGA_OT_pile, ORIGA_OT_pack, ORIGA_OT_money_gun,
+           ORIGA_OT_step_shape, ORIGA_OT_randomize, ORIGA_OT_group_select, ORIGA_OT_group_split, ORIGA_OT_make_editable, ORIGA_OT_pile, ORIGA_OT_pack, ORIGA_OT_money_gun,
            ORIGA_OT_studio, ORIGA_OT_look_save, ORIGA_OT_look_apply, ORIGA_OT_look_delete,
            ORIGA_PT_panel, ORIGA_PT_s_look, ORIGA_PT_s_band, ORIGA_PT_s_many, ORIGA_PT_s_motion,
            ORIGA_PT_s_studio, ORIGA_PT_s_looks, ORIGA_PT_links)
