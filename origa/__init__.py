@@ -11,7 +11,7 @@
 bl_info = {
     "name": "Origa",
     "author": "Kingsley Mkpandiok",
-    "version": (0, 6, 1),
+    "version": (0, 8, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Origa  |  Add > Mesh > Paper Sheet",
     "description": "Turn a plane mesh into paper: fold, roll, curl, arch, wave, crumple. Made for money: banknote sizes, flying & rolled cash, Money Rain",
@@ -47,6 +47,9 @@ SIZES = {
     "SQUARE": ("Square",       150.0, 150.0),
     "RECEIPT": ("Receipt",     240.0, 80.0),
     "RECEIPT_LONG": ("Long Receipt", 560.0, 80.0),
+    "CARD":   ("Playing Card", 88.9, 63.5),
+    "STICKY": ("Sticky Note",  76.0, 76.0),
+    "TICKET": ("Ticket",       150.0, 55.0),
 }
 
 
@@ -263,9 +266,136 @@ def _band_material():
     return mat
 
 
-def _band_across(verts, faces, layers_xyz, ny, rows, frac, p, L, bt, margin, swap):
-    """Band wrapping the short way: slice the stack at one point along its
-    length and hug that outline (works through folds too)."""
+def smooth01(t):
+    t = min(max(t, 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def _densify(loop, n=128):
+    """Add points along long straight runs so twists and wobble stay smooth.
+    Corner points are kept exactly, so the band never cuts into the stack."""
+    m = len(loop)
+    per = sum(math.dist(loop[i], loop[(i + 1) % m]) for i in range(m)) or 1.0
+    step = per / n
+    out = []
+    for i in range(m):
+        a, c = loop[i], loop[(i + 1) % m]
+        k = max(1, int(math.dist(a, c) / step))
+        for t in range(k):
+            out.append((a[0] + (c[0] - a[0]) * t / k, a[1] + (c[1] - a[1]) * t / k))
+    return out
+
+
+def _band_profile(shape, bw, bt):
+    """Cross-section of the band as (lateral, outward) points, counter-clockwise."""
+    if shape == "FLAT":
+        return [(-bw / 2, -bt / 2), (bw / 2, -bt / 2), (bw / 2, bt / 2), (-bw / 2, bt / 2)]
+    seg = 12
+    return [(bw / 2 * math.cos(math.pi + 2 * math.pi * k / seg),
+             bt / 2 * math.sin(math.pi + 2 * math.pi * k / seg)) for k in range(seg)]
+
+
+def _band_tube(verts, faces, loop, lat0, to3d, bw, bt, p, seed, passes=1):
+    """Sweep the band cross-section around a 2D loop (counter-clockwise).
+    to3d(u, v, lat) maps loop-plane coordinates and the lateral axis to 3D.
+    With passes > 1 it is one continuous band wound round several times: the
+    turns lie side by side and step over at one spot, where the last turn
+    crosses back over the others, like a real doubled-up rubber band."""
+    base = _densify(loop, 720 if (p.band_twist or passes > 1) else 160)
+    mb = len(base)
+    if mb < 3:
+        return
+    r = random.Random(seed)
+    o = (r.randrange(mb) + int(p.band_cross_pos * mb)) % mb   # where the crossing lands
+    base = base[o:] + base[:o]
+    cum = [0.0]
+    for i in range(mb):
+        cum.append(cum[-1] + math.dist(base[i], base[(i + 1) % mb]))
+    per = cum[-1] or 1.0
+    m = mb * passes
+
+    # twists: each flips the band over (a half turn) along a short stretch
+    ntw = max(0, p.band_twist)
+    tw_h = 0.07 / passes
+    # keep every twist clear of the join so the angle only ever climbs
+    centers = [min(max((k + r.uniform(0.15, 0.85)) / ntw, tw_h * 1.5), 1.0 - tw_h * 1.5)
+               for k in range(ntw)] if ntw else []
+    # turns side by side, stepping over inside a window around t = 0.5
+    gap = max(bw, bt) * (1.0 + 0.9 * p.band_turn_gap)
+    slots = [(k - (passes - 1) / 2) * gap for k in range(passes)]
+    cw = min(0.06 + 0.42 * p.band_cross_len, 0.48)
+    # wobble: a shared part moves all turns together; a small per-turn part
+    # only uses the free space between turns. Whole cycles only, so no jumps.
+    size = max(bw, bt)
+    wa = p.band_wobble * size * (0.9 if passes == 1 else 0.45)
+    wi = p.band_wobble * min(size, max(0.0, gap - size) * 0.45) if passes > 1 else 0.0
+    ph = [r.uniform(0, 6.283) for _ in range(4)]
+
+    prof = _band_profile(p.band_shape, bw, bt)
+    np_ = len(prof)
+    flat = p.band_shape == "FLAT"
+    rings = [[] for _ in range(np_ * (2 if flat else 1))]
+    for i in range(m):
+        k, ib = divmod(i, mb)
+        t = cum[ib] / per
+        tg = (k + t) / passes
+        a, c = base[ib - 1], base[(ib + 1) % mb]
+        tu, tv = c[0] - a[0], c[1] - a[1]
+        ln = math.hypot(tu, tv) or 1.0
+        nu, nv = tv / ln, -tu / ln              # outward for counter-clockwise loop
+        phi = 0.0
+        for c0 in centers:
+            phi += math.pi * smooth01((tg - c0 + tw_h) / (2 * tw_h))
+        cs, sn = math.cos(phi), math.sin(phi)
+        # lift the twisted section so its lowest edge still rests on the paper
+        lift = (bw / 2) * abs(sn) + (bt / 2) * abs(cs) - bt / 2
+        lat = lat0 + slots[k]
+        if passes > 1:
+            u = smooth01((t - (0.5 - cw)) / (2 * cw))
+            lat += (slots[(k + 1) % passes] - slots[k]) * u
+            if k == passes - 1 and 0.0 < u < 1.0:
+                me_ = slots[k] + (slots[0] - slots[k]) * u
+                dmin = min(abs(me_ - (slots[j] + (slots[j + 1] - slots[j]) * u))
+                           for j in range(passes - 1))
+                ov = smooth01((size * 1.6 - dmin) / (size * 0.8)) * smooth01(min(u, 1.0 - u) / 0.06)
+                lift += bt * 1.12 * ov            # ride over the other turns
+        lat += wa * (0.5 * math.sin(2 * math.pi * t + ph[0])
+                     + 0.3 * math.sin(4 * math.pi * t + ph[1])
+                     + 0.2 * math.sin(10 * math.pi * t + ph[2]))
+        lat += wi * math.sin(2 * math.pi * tg + ph[3])
+        pts = []
+        for (pl, pn) in prof:
+            l2 = pl * cs - pn * sn
+            n2 = pl * sn + pn * cs + lift
+            pts.append(to3d(base[ib][0] + nu * n2, base[ib][1] + nv * n2, lat + l2))
+        if flat:
+            # each side gets its own vertices so the four corners stay crisp
+            for q in range(np_):
+                for e, pt in enumerate((pts[q], pts[(q + 1) % np_])):
+                    rings[2 * q + e].append(len(verts))
+                    verts.append(pt)
+        else:
+            for q in range(np_):
+                rings[q].append(len(verts))
+                verts.append(pts[q])
+    # an odd number of half turns joins each side to the opposite one
+    sh = (np_ // 2) if ntw % 2 else 0
+    for q in range(np_):
+        if flat:
+            a0, a1 = rings[2 * q], rings[2 * q + 1]
+            b0, b1 = rings[2 * ((q + sh) % np_)], rings[2 * ((q + sh) % np_) + 1]
+        else:
+            a0, a1 = rings[q], rings[(q + 1) % np_]
+            b0, b1 = rings[(q + sh) % np_], rings[(q + 1 + sh) % np_]
+        for i in range(m):
+            if i < m - 1:
+                faces.append((a0[i], a0[i + 1], a1[i + 1], a1[i]))
+            else:
+                faces.append((a0[i], b0[0], b1[0], a1[i]))
+
+
+def _band_loop_across(layers_xyz, ny, rows, frac, margin):
+    """Outline of the stack sliced at one point along its length: ((y, z) loop, x)."""
     xs = [v[0] for lay in layers_xyz for v in lay]
     x0, x1 = min(xs), max(xs)
     xb = x0 + (x1 - x0) * frac
@@ -279,34 +409,40 @@ def _band_across(verts, faces, layers_xyz, ny, rows, frac, p, L, bt, margin, swa
                     t = (xb - a[0]) / (c[0] - a[0])
                     pts.append((round(a[1] + (c[1] - a[1]) * t, 6),
                                 round(a[2] + (c[2] - a[2]) * t, 6)))
-    loop = _round_loop(_hull2d(pts), margin)
-    if len(loop) < 3:
-        return
-    bw = p.band_width * L
-    m = len(loop)
-    rings = []
-    for (ox, on) in ((-bw / 2, -bt / 2), (bw / 2, -bt / 2), (bw / 2, bt / 2), (-bw / 2, bt / 2)):
-        ring = []
-        for i in range(m):
-            a, c = loop[i - 1], loop[(i + 1) % m]
-            ty, tz = c[0] - a[0], c[1] - a[1]
-            ln = math.hypot(ty, tz) or 1.0
-            ny_, nz_ = tz / ln, -ty / ln
-            y = loop[i][0] + ny_ * on
-            z = loop[i][1] + nz_ * on
-            x = xb + ox
-            ring.append(len(verts))
-            verts.append((y, -x, z) if swap else (x, y, z))
-        rings.append(ring)
-    for r in range(4):
-        r0, r1 = rings[r], rings[(r + 1) % 4]
-        for i in range(m):
-            i2 = (i + 1) % m
-            faces.append((r0[i], r0[i2], r1[i2], r1[i]))
+    return _round_loop(_hull2d(pts), margin), xb
+
+
+def _band_loop_along(layers_xyz, ny, rows, frac, margin):
+    """Outline of the stack sliced across its width: ((x, z) loop, y)."""
+    fj = frac * ny
+    j0 = min(int(fj), ny - 1) if ny > 0 else 0
+    j1 = min(j0 + 1, ny)
+    t = fj - j0
+    pts, ys = [], []
+    for lay in layers_xyz:
+        for i in range(rows):
+            a = lay[i * (ny + 1) + j0]
+            c = lay[i * (ny + 1) + j1]
+            pts.append((round(a[0] + (c[0] - a[0]) * t, 6), round(a[2] + (c[2] - a[2]) * t, 6)))
+            ys.append(a[1] + (c[1] - a[1]) * t)
+    return _round_loop(_hull2d(pts), margin), sum(ys) / len(ys)
+
+
+def _strap_material():
+    mat = bpy.data.materials.get("Origa Paper Strap")
+    if mat is None:
+        mat = bpy.data.materials.new("Origa Paper Strap")
+        mat.use_nodes = True
+        b = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if b:
+            b.inputs["Base Color"].default_value = (0.78, 0.66, 0.42, 1)
+            b.inputs["Roughness"].default_value = 0.7
+        mat.diffuse_color = (0.78, 0.66, 0.42, 1)
+    return mat
 
 
 def _sync_band(obj, layers_xyz, ny, rows, L, W, swap):
-    """Rubber band(s) around the stack: a child object hugging the outline."""
+    """Rubber band(s) or a paper strap around the stack: a child object."""
     p = obj.origa
     bo = bpy.data.objects.get(p.band_name) if p.band_name else None
     if not p.band:
@@ -324,62 +460,39 @@ def _sync_band(obj, layers_xyz, ny, rows, L, W, swap):
             col.objects.link(bo)
         bo.parent = obj
         bo.matrix_parent_inverse.identity()
-        me.materials.append(_band_material())
         p["band_name"] = bo.name
+    mat = _strap_material() if p.band_style == "STRAP" else _band_material()
+    if bo.data.materials:
+        if bo.data.materials[0] is None or bo.data.materials[0].name in ("Origa Rubber Band", "Origa Paper Strap"):
+            bo.data.materials[0] = mat
+    else:
+        bo.data.materials.append(mat)
 
-    bw = p.band_width * W
     bt = max(p.band_thickness, 1e-4)
     margin = max(p.thickness, 0.0) * 0.5 + bt * 0.5
     verts, faces = [], []
     n = max(1, p.band_count)
+    wraps = max(1, p.band_wraps)
+    across = p.band_direction == "WIDTH"
+    bw = p.band_width * (L if across else W)
+    if across:
+        def to3d(u, v, lat):
+            return (u, -lat, v) if swap else (lat, u, v)
+    else:
+        def to3d(u, v, lat):
+            return (lat, -u, v) if swap else (u, lat, v)
+    get = _band_loop_across if across else _band_loop_along
     for b in range(n):
         if n == 1:
             frac = p.band_position
         else:
             frac = p.band_position + (b - (n - 1) / 2) * p.band_spacing
         frac = min(max(frac, 0.02), 0.98)
-        if p.band_direction == "WIDTH":
-            _band_across(verts, faces, layers_xyz, ny, rows, frac, p, L, bt, margin, swap)
-            continue
-        fj = frac * ny
-        j0 = min(int(fj), ny - 1) if ny > 0 else 0
-        j1 = min(j0 + 1, ny)
-        t = fj - j0
-        pts, ys = [], []
-        for lay in layers_xyz:
-            for i in range(rows):
-                a = lay[i * (ny + 1) + j0]
-                c = lay[i * (ny + 1) + j1]
-                x = a[0] + (c[0] - a[0]) * t
-                y = a[1] + (c[1] - a[1]) * t
-                z = a[2] + (c[2] - a[2]) * t
-                pts.append((round(x, 6), round(z, 6)))
-                ys.append(y)
-        yc = sum(ys) / len(ys)
-        loop = _round_loop(_hull2d(pts), margin)
+        loop, lat0 = get(layers_xyz, ny, rows, frac, margin)
         if len(loop) < 3:
             continue
-        # outward normals of the loop for inner/outer faces
-        m = len(loop)
-        rings = []
-        for (oy, on) in ((-bw / 2, -bt / 2), (bw / 2, -bt / 2), (bw / 2, bt / 2), (-bw / 2, bt / 2)):
-            ring = []
-            for i in range(m):
-                a, c = loop[i - 1], loop[(i + 1) % m]
-                tx, tz = c[0] - a[0], c[1] - a[1]
-                ln = math.hypot(tx, tz) or 1.0
-                nx_, nz_ = tz / ln, -tx / ln   # outward for counter-clockwise loop
-                x = loop[i][0] + nx_ * on
-                z = loop[i][1] + nz_ * on
-                y = yc + oy
-                ring.append(len(verts))
-                verts.append((y, -x, z) if swap else (x, y, z))
-            rings.append(ring)
-        for r in range(4):
-            r0, r1 = rings[r], rings[(r + 1) % 4]
-            for i in range(m):
-                i2 = (i + 1) % m
-                faces.append((r0[i], r0[i2], r1[i2], r1[i]))
+        _band_tube(verts, faces, loop, lat0, to3d, bw, bt, p,
+                   seed=p.seed * 7919 + b * 131 + 3, passes=wraps)
     me = bo.data
     me.clear_geometry()
     me.from_pydata(verts, [], faces)
@@ -509,7 +622,8 @@ def build_sheet(obj, frame=None):
     kc = cross / W if abs(cross) > 1e-6 else 0.0
     seed_v = Vector((p.seed * 17.31, p.seed * 5.77, p.seed * 3.13))
 
-    verts, uvs_per_vert, norms = [], [], []
+    verts, uvs_per_vert, norms, edge_vals = [], [], [], []
+    edge_w = 0.1 * min(L, W)
     for i, k in enumerate(ks):
         s = k * ds
         # centre point & frame (rotated to anchor)
@@ -555,6 +669,8 @@ def build_sheet(obj, frame=None):
 
             verts.append((P.x, P.y, P.z))
             norms.append((Nt.x, Nt.y, Nt.z))
+            e = min(s, L - s, v - v_lo, v_hi - v) / edge_w
+            edge_vals.append(1.0 - min(max(e, 0.0), 1.0))
             if p.bend_axis == "LENGTH":
                 uvs_per_vert.append((s / L, (v + W / 2.0) / W))
             else:
@@ -571,12 +687,26 @@ def build_sheet(obj, frame=None):
     gapd = _stack_gap(p, L)
     rng = random.Random(p.seed * 7919 + 11)
     layers = []
+    fan = math.radians(p.stack_fan)
+    if fan and notes > 1:
+        r0 = verts[:ny + 1]
+        fpx = sum(q[0] for q in r0) / len(r0)
+        fpy = sum(q[1] for q in r0) / len(r0)
     for n_i in range(notes):
         off = outward * gapd * n_i
         slide = (rng.uniform(-1, 1) * p.stack_jitter * W * 0.04) if n_i else 0.0
         lay = []
-        for (x, y, z), (nx_, ny_, nz_) in zip(verts, norms):
-            lay.append((x + nx_ * off, y + ny_ * off + slide, z + nz_ * off))
+        if fan and notes > 1:
+            # spread like a hand of cards, pivoting at the start of the sheet
+            ang = fan * (n_i / (notes - 1) - 0.5) + rng.uniform(-1, 1) * p.stack_jitter * 0.05
+            ca_, sa_ = math.cos(ang), math.sin(ang)
+            for (x, y, z), (nx_, ny_, nz_) in zip(verts, norms):
+                x1, y1 = x - fpx, y - fpy
+                lay.append((fpx + x1 * ca_ - y1 * sa_ + nx_ * off,
+                            fpy + x1 * sa_ + y1 * ca_ + ny_ * off + slide, z + nz_ * off))
+        else:
+            for (x, y, z), (nx_, ny_, nz_) in zip(verts, norms):
+                lay.append((x + nx_ * off, y + ny_ * off + slide, z + nz_ * off))
         layers.append(lay)
 
     rows = len(ks)
@@ -611,6 +741,9 @@ def build_sheet(obj, frame=None):
             if p.uv_mirror:
                 loop_uvs[q + 1] = 1.0 - loop_uvs[q + 1]
     uv.data.foreach_set("uv", loop_uvs)
+    # 0 in the middle of the paper, 1 at its edges: drives Aged / Burnt / Wet
+    att = me.attributes.get("origa_edge") or me.attributes.new("origa_edge", "FLOAT", "POINT")
+    att.data.foreach_set("value", edge_vals * notes)
     me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
     me.update()
 
@@ -712,6 +845,61 @@ def _upd_width(self, context):
 # --------------------------------------------------------------------------
 # Properties
 # --------------------------------------------------------------------------
+BAND_STYLES = {
+    "SINGLE":  dict(band_shape="ROUND", band_wraps=1, band_twist=0, band_cross_len=0.0, band_wobble=0.0,
+                    band_width=0.022, band_turn_gap=0.5),
+    "WOUND":   dict(band_shape="ROUND", band_wraps=3, band_twist=0, band_cross_len=0.0, band_wobble=0.2,
+                    band_width=0.02, band_turn_gap=0.5),
+    "CROSSED": dict(band_shape="FLAT", band_wraps=2, band_twist=0, band_cross_len=0.8, band_wobble=0.0,
+                    band_width=0.018, band_turn_gap=6.0),
+    "CORD":    dict(band_shape="ROUND", band_wraps=3, band_twist=0, band_cross_len=0.0, band_wobble=0.6,
+                    band_width=0.012, band_turn_gap=0.0),
+    "STRAP":   dict(band_shape="FLAT", band_wraps=1, band_twist=0, band_cross_len=0.0, band_wobble=0.0,
+                    band_width=0.34, band_turn_gap=0.5, band_count=1, band_direction="WIDTH"),
+}
+
+
+def _set_many(p, values):
+    global _SUSPEND
+    old = _SUSPEND
+    _SUSPEND = True
+    try:
+        for k, v in values.items():
+            setattr(p, k, v)
+    finally:
+        _SUSPEND = old
+
+
+def _upd_band_style(self, context):
+    vals = BAND_STYLES.get(self.band_style)
+    if vals:
+        vals = dict(vals)
+        if self.band_style == "STRAP":
+            vals["band_thickness"] = max(self.thickness * 0.6, 0.002)
+        # a preset sets the style without switching the band on; a person picking one does
+        _set_many(self, vals if _SUSPEND else {"band": True, **vals})
+    _upd(self, context)
+
+
+def _upd_wear(self, context):
+    w = self.wear
+    _set_many(self, dict(crumple=w * 0.45, crumple_scale=5.0, crumple_sharp=0.8,
+                         edge_curl=w * 18.0, edge_curl_size=0.2))
+    _upd(self, context)
+
+
+EDGE_TEAR = {"CLEAN": 0.0, "AGED": 0.012, "BURNT": 0.06, "WET": 0.0}
+
+
+def _upd_edges(self, context):
+    vals = {"tear_depth": EDGE_TEAR[self.edges]}
+    if self.edges == "BURNT":
+        vals["tear_detail"] = 10.0
+    _set_many(self, vals)
+    _upd(self, context)
+    _apply_edge_material(self.id_data)
+
+
 class OrigaProps(bpy.types.PropertyGroup):
     is_paper: BoolProperty(default=False)
 
@@ -814,10 +1002,49 @@ class OrigaProps(bpy.types.PropertyGroup):
         default="LENGTH", update=_upd)
     band_position: FloatProperty(name="Position", default=0.5, min=0.0, max=1.0, subtype="FACTOR", update=_upd)
     band_spacing: FloatProperty(name="Band Spacing", default=0.18, min=0.02, max=0.5, update=_upd)
-    band_width: FloatProperty(name="Band Width", default=0.04, min=0.005, max=0.3, update=_upd)
+    band_width: FloatProperty(name="Band Width", default=0.022, min=0.002, max=0.6, update=_upd)
     band_thickness: FloatProperty(name="Band Thickness", default=0.01, min=0.0005, soft_max=0.05,
                                   precision=4, unit="LENGTH", update=_upd)
+    band_shape: EnumProperty(
+        name="Band Shape",
+        items=[("ROUND", "Round", "Soft, rounded rubber"),
+               ("FLAT", "Flat", "Flat strip with four crisp edges, like most real rubber bands")],
+        default="ROUND", update=_upd)
+    band_twist: IntProperty(name="Twists", default=0, min=0, max=6, update=_upd,
+                            description="Places where the band is twisted over on itself")
+    band_wraps: IntProperty(name="Wraps", default=1, min=1, max=6, update=_upd,
+                            description="How many times each band is wound round the stack")
+    band_cross_len: FloatProperty(name="Cross Length", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                                  update=_upd,
+                                  description="How long the turns take to cross: a short kink, or a long X across the stack")
+    band_cross_pos: FloatProperty(name="Cross Position", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                                  update=_upd, description="Turn the crossing point round the stack")
+    band_turn_gap: FloatProperty(name="Turn Spacing", default=0.5, min=0.0, max=8.0, update=_upd,
+                                 description="Space between the turns of a wound band (0 = turns touch)")
+    band_wobble: FloatProperty(name="Wobble", default=0.0, min=0.0, max=1.0, subtype="FACTOR", update=_upd,
+                               description="Let the band drift sideways instead of running perfectly straight")
+    band_style: EnumProperty(
+        name="Band Style",
+        items=[("SINGLE", "Single", "One rubber band, once round"),
+               ("WOUND", "Wound", "One band wound round three times"),
+               ("CROSSED", "Crossed", "Two turns crossing in a long X"),
+               ("CORD", "Cord", "Thin band wound tight like a cord"),
+               ("STRAP", "Paper Strap", "A bank-style paper strap"),
+               ("CUSTOM", "Custom", "Your own band settings")],
+        default="CUSTOM", update=_upd_band_style)
+    stack_fan: FloatProperty(name="Fan", default=0.0, soft_min=-120, soft_max=120, update=_upd,
+                             description="Spread the notes out like a hand of cards (degrees across the stack)")
+    wear: FloatProperty(name="Wear", default=0.0, min=0.0, max=1.0, subtype="FACTOR", update=_upd_wear,
+                        description="Crumple, creases and curled corners together, for used paper")
+    edges: EnumProperty(
+        name="Edges",
+        items=[("CLEAN", "Clean", "Crisp, new paper"),
+               ("AGED", "Aged", "Yellowed, slightly ragged edges"),
+               ("BURNT", "Burnt", "Torn, darkened, burnt edges"),
+               ("WET", "Wet", "Darker, shinier, soaked-looking paper")],
+        default="CLEAN", update=_upd_edges)
     band_name: StringProperty(default="", options={"HIDDEN"})
+    preset_key: StringProperty(default="FLAT", options={"HIDDEN"})
 
     # torn edges
     tear_depth: FloatProperty(name="Torn Edges", default=0.0, min=0.0, max=0.3, update=_upd,
@@ -876,7 +1103,8 @@ _RESET = dict(wave_amount=0.0, wave_count=1.0, wave_phase=0.0, twist=0.0, cross_
               edge_curl_size=0.2, crumple=0.0, bend_axis="LENGTH", anchor="CENTER",
               curl_start=0.0, curl_start_size=0.1, curl_end=0.0, curl_end_size=0.15,
               lift_angle=0.0, lift_at=0.3, lift_softness=0.08, arch_count=0,
-              arch_height=0.1, arch_width=0.03, arch_decay=0.85, arch_start=0.3, arch_lean=0.0)
+              arch_height=0.1, arch_width=0.03, arch_decay=0.85, arch_start=0.3, arch_lean=0.0,
+              stack_fan=0.0, band_spacing=0.18, band_style="SINGLE")
 
 PRESETS = {
     "FLAT":      ("Flat", {}),
@@ -917,17 +1145,38 @@ PRESETS = {
         curl_start_size=0.06)),
     "WORN":      ("Used / Worn", dict(fold_count=1, fold_angle=18, crease_softness=0.02,
                                       crumple=0.25, crumple_scale=5.0, crumple_sharp=0.8, edge_curl=12)),
+    "BUNDLE":    ("Bank Bundle", dict(stack_count=14, stack_jitter=0.04, band=True, band_style="STRAP")),
+    "FAN":       ("Fanned Cash", dict(stack_count=7, stack_fan=70, stack_jitter=0.1, cross_bend=6,
+                                      anchor="START")),
+    "CARDS":     ("Playing Cards", dict(size_preset="CARD", stack_count=5, stack_fan=55, stack_jitter=0.0,
+                                        anchor="START", cross_bend=4)),
+    "STICKY":    ("Sticky Note", dict(size_preset="STICKY", curl_end=35, curl_end_size=0.3, anchor="START")),
+    "TICKET":    ("Ticket", dict(size_preset="TICKET", cross_bend=8, curl_start=18, curl_start_size=0.15,
+                                 wave_amount=6)),
+}
+
+CATEGORIES = {
+    "MONEY":    ("Money", ["STACK_ROLL", "BUNDLE", "FAN", "STACK_FOLD", "FLYING", "ROLLED", "ROLL_TIGHT",
+                           "HALF", "WORN", "CRUMPLED"]),
+    "FOLDS":    ("Folds", ["HALF", "HALF_OPEN", "TRIFOLD", "ACCORDION", "LENGTHWISE", "STACK_FOLD"]),
+    "ROLLS":    ("Rolls", ["ROLLED", "ROLL_TIGHT", "SCROLL", "PARCHMENT", "STACK_ROLL"]),
+    "RECEIPTS": ("Receipts", ["RECEIPT_STAND", "RECEIPT_S", "RECEIPT_ARCH", "TICKET"]),
+    "PAPER":    ("Paper", ["FLAT", "RIBBON", "CURLED", "CRUMPLED", "STICKY", "CARDS"]),
 }
 
 
-def apply_preset(obj, key, frame=None):
+def apply_preset(obj, key, frame=None, with_size=False):
     global _SUSPEND
     p = obj.origa
     _SUSPEND = True
     try:
         shape = {**_RESET, **PRESETS[key][1]}
-        # A shape never changes the sheet's size; resolution only ever goes up.
-        shape.pop("size_preset", None)
+        # A shape never changes the sheet's size (unless asked); resolution only ever goes up.
+        size = shape.pop("size_preset", None)
+        if with_size and p.size_preset != "CUSTOM":
+            p.size_preset = size or "USD"
+            _apply_size(p)
+        p.preset_key = key
         if shape.get("res_bend", 0) <= p.res_bend:
             shape.pop("res_bend", None)
         for k, v in shape.items():
@@ -1078,6 +1327,8 @@ class ORIGA_OT_texture(bpy.types.Operator):
                     obj.data.materials[0] = mat
                 else:
                     obj.data.materials.append(mat)
+                if obj.origa.is_paper and obj.origa.edges != "CLEAN":
+                    _apply_edge_material(obj)
         return {"FINISHED"}
 
 
@@ -1167,6 +1418,523 @@ class ORIGA_OT_freeze(bpy.types.Operator):
 
 
 # --------------------------------------------------------------------------
+# Edges: Aged / Burnt / Wet colour the paper towards its edges
+# --------------------------------------------------------------------------
+EDGE_LOOK = {
+    "AGED":  dict(color=(0.55, 0.40, 0.20, 1.0), lo=0.25, hi=1.0, amount=0.55, noise=0.25, rough=None),
+    "BURNT": dict(color=(0.05, 0.03, 0.02, 1.0), lo=0.68, hi=0.9, amount=0.95, noise=0.35, rough=None),
+    "WET":   dict(color=(0.10, 0.10, 0.09, 1.0), lo=-1.0, hi=2.0, amount=0.35, noise=0.0, rough=0.25),
+}
+
+
+def _apply_edge_material(obj):
+    """Give the sheet a copy of its material that darkens towards the edges."""
+    if obj is None or obj.type != "MESH" or not obj.data.materials:
+        return
+    p = obj.origa
+    mat = obj.data.materials[0]
+    if mat is None:
+        return
+    src = bpy.data.materials.get(mat.get("origa_src", "")) if mat.get("origa_src") else mat
+    if src is None:
+        src = mat
+    if p.edges == "CLEAN":
+        obj.data.materials[0] = src
+        return
+    name = f"{src.name} · {p.edges.title()}"
+    new = bpy.data.materials.get(name)
+    if new is None:
+        new = src.copy()
+        new.name = name
+        new["origa_src"] = src.name
+        look = EDGE_LOOK[p.edges]
+        nt = new.node_tree
+        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is not None:
+            base_in = bsdf.inputs["Base Color"]
+            if base_in.is_linked:
+                base_src = base_in.links[0].from_socket
+            else:
+                rgb = nt.nodes.new("ShaderNodeRGB")
+                rgb.outputs[0].default_value = base_in.default_value
+                rgb.location = (bsdf.location.x - 700, bsdf.location.y + 200)
+                base_src = rgb.outputs[0]
+            attr = nt.nodes.new("ShaderNodeAttribute")
+            attr.attribute_name = "origa_edge"
+            attr.location = (bsdf.location.x - 900, bsdf.location.y - 250)
+            fac = attr.outputs["Fac"]
+            if look["noise"]:
+                nz = nt.nodes.new("ShaderNodeTexNoise")
+                nz.inputs["Scale"].default_value = 12.0
+                nz.location = (bsdf.location.x - 900, bsdf.location.y - 450)
+                add = nt.nodes.new("ShaderNodeMath")
+                add.operation = "MULTIPLY_ADD"
+                add.inputs[1].default_value = look["noise"]
+                add.location = (bsdf.location.x - 700, bsdf.location.y - 400)
+                nt.links.new(nz.outputs["Fac"], add.inputs[0])
+                nt.links.new(fac, add.inputs[2])
+                fac = add.outputs[0]
+            mr = nt.nodes.new("ShaderNodeMapRange")
+            mr.inputs["From Min"].default_value = look["lo"]
+            mr.inputs["From Max"].default_value = look["hi"]
+            mr.inputs["To Max"].default_value = look["amount"]
+            mr.clamp = True
+            mr.location = (bsdf.location.x - 500, bsdf.location.y - 300)
+            nt.links.new(fac, mr.inputs["Value"])
+            mix = nt.nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.blend_type = "MULTIPLY" if p.edges == "WET" else "MIX"
+            mix.location = (bsdf.location.x - 260, bsdf.location.y)
+            nt.links.new(mr.outputs["Result"], mix.inputs[0])
+            nt.links.new(base_src, mix.inputs[6])
+            mix.inputs[7].default_value = look["color"]
+            nt.links.new(mix.outputs[2], base_in)
+            if look["rough"] is not None:
+                bsdf.inputs["Roughness"].default_value = look["rough"]
+        new.diffuse_color = tuple(0.5 * (a + b) for a, b in zip(src.diffuse_color, EDGE_LOOK[p.edges]["color"]))
+    obj.data.materials[0] = new
+
+
+# --------------------------------------------------------------------------
+# Simple mode: shape picker, Random, Many at Once, Motion, Studio, My Looks
+# --------------------------------------------------------------------------
+_PREVIEWS = None
+_PNUM = {k: i for i, k in enumerate(PRESETS)}
+_SHAPE_ITEMS = []
+
+
+def _active_paper(context=None):
+    context = context or bpy.context
+    obj = getattr(context, "active_object", None)
+    if obj is not None and obj.type == "MESH" and obj.origa.is_paper:
+        return obj
+    return None
+
+
+def _shape_items(self, context):
+    cat = self.origa_cat if self else "MONEY"
+    items = []
+    for key in CATEGORIES[cat][1]:
+        icon = _PREVIEWS[key].icon_id if (_PREVIEWS is not None and key in _PREVIEWS) else 0
+        items.append((key, PRESETS[key][0], "", icon, _PNUM[key]))
+    _SHAPE_ITEMS[:] = items
+    return _SHAPE_ITEMS
+
+
+def _shape_get(self):
+    keys = CATEGORIES[self.origa_cat][1]
+    obj = _active_paper()
+    key = obj.origa.preset_key if obj else None
+    return _PNUM[key if key in keys else keys[0]]
+
+
+def _reapply_macros(obj, key):
+    """Keep Wear and Edges when the shape changes."""
+    p = obj.origa
+    shape = PRESETS[key][1]
+    vals = {}
+    if p.wear > 0 and "crumple" not in shape:
+        w = p.wear
+        vals.update(crumple=w * 0.45, crumple_scale=5.0, crumple_sharp=0.8, edge_curl=w * 18.0)
+    if p.edges != "CLEAN" and "tear_depth" not in shape:
+        vals["tear_depth"] = EDGE_TEAR[p.edges]
+    if vals:
+        _set_many(p, vals)
+        build_sheet(obj, bpy.context.scene.frame_current)
+
+
+def _use_shape(obj, key):
+    apply_preset(obj, key, bpy.context.scene.frame_current, with_size=True)
+    _reapply_macros(obj, key)
+
+
+def _shape_set(self, value):
+    key = list(PRESETS)[value]
+    obj = _active_paper()
+    if obj is not None:
+        _use_shape(obj, key)
+
+
+class ORIGA_OT_step_shape(bpy.types.Operator):
+    bl_idname = "origa.step_shape"
+    bl_label = "Next Shape"
+    bl_description = "Show the next or previous shape in this category"
+    bl_options = {"REGISTER", "UNDO"}
+    step: IntProperty(default=1)
+
+    def execute(self, context):
+        obj = _active_paper(context)
+        if obj is None:
+            return {"CANCELLED"}
+        keys = CATEGORIES[context.window_manager.origa_cat][1]
+        cur = obj.origa.preset_key
+        i = keys.index(cur) if cur in keys else -1 if self.step > 0 else 0
+        _use_shape(obj, keys[(i + self.step) % len(keys)])
+        return {"FINISHED"}
+
+
+class ORIGA_OT_randomize(bpy.types.Operator):
+    bl_idname = "origa.randomize"
+    bl_label = "Random"
+    bl_description = "Pick a random shape and look from this category. Press again for another"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        obj = _active_paper(context)
+        if obj is None:
+            return {"CANCELLED"}
+        rng = random.Random()
+        keys = CATEGORIES[context.window_manager.origa_cat][1]
+        _use_shape(obj, rng.choice(keys))
+        p = obj.origa
+        vals = dict(seed=rng.randint(0, 999))
+        if p.stack_count > 1:
+            vals["stack_jitter"] = round(rng.uniform(0.0, 0.8), 2)
+        _set_many(p, vals)
+        p.wear = round(rng.uniform(0.0, 0.35), 2)
+        if p.band:
+            p.band_style = rng.choice(["SINGLE", "WOUND", "CROSSED", "CORD", "STRAP"])
+        build_sheet(obj, context.scene.frame_current)
+        return {"FINISHED"}
+
+
+def _copy_with_children(obj, col):
+    new = obj.copy()                      # shares the mesh: edits to the original show up here
+    col.objects.link(new)
+    global _SUSPEND
+    _SUSPEND = True
+    new.origa.is_paper = False
+    new.origa.flutter = False
+    new.origa["band_name"] = ""
+    _SUSPEND = False
+    for ch in obj.children:
+        c2 = ch.copy()
+        col.objects.link(c2)
+        c2.parent = new
+    return new
+
+
+def _new_collection(context, name):
+    col = bpy.data.collections.new(name)
+    context.scene.collection.children.link(col)
+    return col
+
+
+class ORIGA_OT_pile(bpy.types.Operator):
+    bl_idname = "origa.make_pile"
+    bl_label = "Make Pile"
+    bl_description = "Heap copies of this sheet into a pile. The copies follow the original's shape"
+    bl_options = {"REGISTER", "UNDO"}
+    count: IntProperty(name="Count", default=40, min=2, max=500)
+    spread: FloatProperty(name="Spread", default=0.5, min=0.05, max=3.0)
+    seed: IntProperty(name="Seed", default=1)
+
+    def invoke(self, context, event):
+        wm = context.window_manager
+        self.count, self.spread = wm.origa_pile_count, wm.origa_pile_spread
+        return self.execute(context)
+
+    def execute(self, context):
+        obj = _active_paper(context)
+        if obj is None:
+            self.report({"ERROR"}, "Select an Origa sheet")
+            return {"CANCELLED"}
+        rng = random.Random(self.seed)
+        col = _new_collection(context, "Origa Pile")
+        d = obj.dimensions
+        size = max(d.x, d.y)
+        R = size * (0.6 + self.spread * 2.0)
+        H = max(d.z, size * 0.03) * math.sqrt(self.count) * 0.55
+        base = obj.matrix_world.translation.copy()
+        pts = sorted(((math.sqrt(rng.random()) * R, rng.uniform(0, math.tau)) for _ in range(self.count)),
+                     reverse=True)
+        for i, (r, a) in enumerate(pts):
+            new = _copy_with_children(obj, col)
+            z = H * (1.0 - r / R) ** 1.3 + rng.uniform(0, max(d.z, size * 0.02))
+            new.location = base + Vector((math.cos(a) * r, math.sin(a) * r, z))
+            new.rotation_euler = (rng.uniform(-0.18, 0.18), rng.uniform(-0.18, 0.18), rng.uniform(0, math.tau))
+        return {"FINISHED"}
+
+
+class ORIGA_OT_pack(bpy.types.Operator):
+    bl_idname = "origa.pack"
+    bl_label = "Pack Neatly"
+    bl_description = "Lay copies of this sheet out in neat rows and layers, like stacks in a case"
+    bl_options = {"REGISTER", "UNDO"}
+    count: IntProperty(name="Count", default=24, min=2, max=500)
+
+    def invoke(self, context, event):
+        self.count = context.window_manager.origa_pack_count
+        return self.execute(context)
+
+    def execute(self, context):
+        obj = _active_paper(context)
+        if obj is None:
+            self.report({"ERROR"}, "Select an Origa sheet")
+            return {"CANCELLED"}
+        rng = random.Random(3)
+        col = _new_collection(context, "Origa Packed")
+        d = obj.dimensions
+        per = min(self.count, 12)
+        cols = max(1, round(math.sqrt(per * d.y / max(d.x, 1e-6))))
+        rows = math.ceil(per / cols)
+        base = obj.matrix_world.translation.copy()
+        for i in range(self.count):
+            lay, rest = divmod(i, cols * rows)
+            r, c = divmod(rest, cols)
+            new = _copy_with_children(obj, col)
+            new.location = base + Vector(((c - (cols - 1) / 2) * d.x * 1.04,
+                                          (r - (rows - 1) / 2) * d.y * 1.06,
+                                          lay * max(d.z, 1e-3) * 1.02))
+            new.rotation_euler = (0, 0, rng.uniform(-0.03, 0.03))
+        return {"FINISHED"}
+
+
+class ORIGA_OT_money_gun(bpy.types.Operator):
+    bl_idname = "origa.money_gun"
+    bl_label = "Money Gun"
+    bl_description = "Shoot copies of this sheet out in a spray, animated from the current frame"
+    bl_options = {"REGISTER", "UNDO"}
+    count: IntProperty(name="Count", default=30, min=1, max=300)
+    speed: FloatProperty(name="Speed", default=1.0, min=0.1, max=5.0)
+    spread: FloatProperty(name="Spread", default=25.0, min=0.0, max=90.0, subtype="NONE")
+    every: IntProperty(name="Frames Between", default=2, min=1, max=30)
+    seed: IntProperty(name="Seed", default=1)
+
+    def execute(self, context):
+        obj = _active_paper(context)
+        if obj is None:
+            self.report({"ERROR"}, "Select an Origa sheet")
+            return {"CANCELLED"}
+        scn = context.scene
+        fps = scn.render.fps / max(scn.render.fps_base, 1e-6)
+        rng = random.Random(self.seed)
+        col = _new_collection(context, "Money Gun")
+        size = max(obj.dimensions.x, obj.dimensions.y, 1e-3)
+        mw = obj.matrix_world
+        origin = mw.translation.copy()
+        fwd = (mw.to_3x3() @ Vector((1, 0, 0))).normalized()
+        up = Vector((0, 0, 1))
+        side = fwd.cross(up)
+        if side.length < 1e-4:
+            side = Vector((1, 0, 0))
+        side.normalize()
+        g = Vector((0, 0, -size * 4.0))
+        f_start = scn.frame_current
+        life = int(fps * 2.2)
+        spread = math.radians(self.spread)
+        for i in range(self.count):
+            new = _copy_with_children(obj, col)
+            f0 = f_start + i * self.every
+            yaw, pitch = rng.uniform(-spread, spread), rng.uniform(0.15, 0.15 + spread)
+            dirv = (fwd * math.cos(yaw) + side * math.sin(yaw)) * math.cos(pitch) + up * math.sin(pitch)
+            v = dirv.normalized() * size * 6.0 * self.speed * rng.uniform(0.8, 1.2)
+            spin = Vector((rng.uniform(-6, 6), rng.uniform(-6, 6), rng.uniform(-3, 3)))
+            rot0 = Vector(obj.rotation_euler)
+            new.hide_viewport = new.hide_render = True
+            new.keyframe_insert("hide_viewport", frame=f0 - 1)
+            new.keyframe_insert("hide_render", frame=f0 - 1)
+            new.hide_viewport = new.hide_render = False
+            new.keyframe_insert("hide_viewport", frame=f0)
+            new.keyframe_insert("hide_render", frame=f0)
+            drag = 0.6
+            for step in range(0, life + 1, 3):
+                t = step / fps
+                k = (1 - math.exp(-drag * t)) / drag
+                new.location = origin + v * k + g * (0.5 * t * t) * 0.6
+                new.rotation_euler = rot0 + spin * t
+                new.keyframe_insert("location", frame=f0 + step)
+                new.keyframe_insert("rotation_euler", frame=f0 + step)
+        scn.frame_end = max(scn.frame_end, f_start + self.count * self.every + life)
+        return {"FINISHED"}
+
+
+def _look_at(obj, target):
+    obj.rotation_euler = (target - obj.location).to_track_quat("-Z", "Y").to_euler()
+
+
+class ORIGA_OT_studio(bpy.types.Operator):
+    bl_idname = "origa.add_studio"
+    bl_label = "Add Studio"
+    bl_description = "Add a curved backdrop, soft lights and a camera framed on the selected sheet"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        wm = context.window_manager
+        obj = context.active_object
+        if obj is None:
+            self.report({"ERROR"}, "Select the object to shoot")
+            return {"CANCELLED"}
+        pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        for ch in obj.children:
+            pts += [ch.matrix_world @ Vector(c) for c in ch.bound_box]
+        lo = Vector((min(q.x for q in pts), min(q.y for q in pts), min(q.z for q in pts)))
+        hi = Vector((max(q.x for q in pts), max(q.y for q in pts), max(q.z for q in pts)))
+        ctr = (lo + hi) / 2
+        R = max((hi - lo).length / 2, 1e-3)
+        old = bpy.data.collections.get("Origa Studio")
+        if old is not None:
+            for o in list(old.objects):
+                bpy.data.objects.remove(o)
+            bpy.data.collections.remove(old)
+        col = _new_collection(context, "Origa Studio")
+        # backdrop: floor sweeping up into a wall behind the subject
+        floor_z = lo.z - R * 0.02
+        D, Rc, Hh, Wd = R * 6, R * 2.5, R * 6, R * 14
+        prof = [(-D, 0.0)]
+        for k in range(13):
+            a = k / 12 * math.pi / 2
+            prof.append((R * 1.5 + Rc * math.sin(a), Rc * (1 - math.cos(a))))
+        prof.append((R * 1.5 + Rc, Hh))
+        verts, faces = [], []
+        for x in (-Wd / 2, Wd / 2):
+            for (y, z) in prof:
+                verts.append((ctr.x + x, ctr.y + y, floor_z + z))
+        n = len(prof)
+        for k in range(n - 1):
+            faces.append((k, k + 1, n + k + 1, n + k))
+        me = bpy.data.meshes.new("Origa Backdrop")
+        me.from_pydata(verts, [], faces)
+        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+        bd = bpy.data.objects.new("Origa Backdrop", me)
+        col.objects.link(bd)
+        mat = bpy.data.materials.get("Origa Backdrop") or bpy.data.materials.new("Origa Backdrop")
+        mat.use_nodes = True
+        b = next((nd for nd in mat.node_tree.nodes if nd.type == "BSDF_PRINCIPLED"), None)
+        c = (*wm.origa_backdrop, 1.0)
+        if b:
+            b.inputs["Base Color"].default_value = c
+            b.inputs["Roughness"].default_value = 0.65
+        mat.diffuse_color = c
+        me.materials.append(mat)
+        # lights
+        for name, pos, power, size in (("Key", (-3, -3, 4), 220, 3), ("Fill", (4, -2, 2), 60, 4),
+                                       ("Rim", (0, 4, 4), 110, 2.5)):
+            ld = bpy.data.lights.new(f"Origa {name}", "AREA")
+            ld.energy = power * R * R
+            ld.size = size * R
+            lo_ = bpy.data.objects.new(f"Origa {name}", ld)
+            col.objects.link(lo_)
+            lo_.location = ctr + Vector(pos) * R
+            _look_at(lo_, ctr)
+        # camera
+        cd = bpy.data.cameras.new("Origa Camera")
+        cam = bpy.data.objects.new("Origa Camera", cd)
+        col.objects.link(cam)
+        shot = wm.origa_cam
+        if shot == "TOP":
+            cam.location, cd.lens = ctr + Vector((0, -0.01, 7.5)) * R, 50
+        elif shot == "CLOSE":
+            cam.location, cd.lens = ctr + Vector((1.4, -2.8, 1.1)) * R, 70
+        else:
+            cam.location, cd.lens = ctr + Vector((0, -5.5, 2.2)) * R, 50
+        _look_at(cam, ctr)
+        context.scene.camera = cam
+        return {"FINISHED"}
+
+
+# ---- My Looks: saved slider settings you can reuse on any sheet ----
+_LOOK_SKIP = {"rna_type", "name", "is_paper", "band_name", "bend_len", "length", "width",
+              "size_preset", "keep_shape", "flutter", "edges", "wear"}
+
+
+def _looks_path():
+    import os
+    try:
+        folder = bpy.utils.extension_path_user(__package__, create=True)
+    except Exception:
+        folder = bpy.utils.user_resource("CONFIG", path="origa", create=True)
+    return os.path.join(folder, "looks.json")
+
+
+def _load_looks():
+    import json
+    import os
+    path = _looks_path()
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_looks(data):
+    import json
+    with open(_looks_path(), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+
+
+class ORIGA_OT_look_save(bpy.types.Operator):
+    bl_idname = "origa.look_save"
+    bl_label = "Save This Look"
+    bl_description = "Save this sheet's shape and settings so you can reuse them on any sheet, in any file"
+    name: StringProperty(name="Name", default="My Look")
+
+    def invoke(self, context, event):
+        obj = _active_paper(context)
+        if obj is not None:
+            self.name = PRESETS.get(obj.origa.preset_key, ("My Look",))[0]
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        obj = _active_paper(context)
+        if obj is None:
+            return {"CANCELLED"}
+        p = obj.origa
+        vals = {}
+        for prop in p.bl_rna.properties:
+            k = prop.identifier
+            if k in _LOOK_SKIP or prop.is_readonly:
+                continue
+            v = getattr(p, k)
+            if isinstance(v, (int, float, str, bool)):
+                vals[k] = v
+        vals["wear"] = p.wear
+        vals["edges"] = p.edges
+        data = _load_looks()
+        data[self.name.strip() or "My Look"] = vals
+        _save_looks(data)
+        return {"FINISHED"}
+
+
+class ORIGA_OT_look_apply(bpy.types.Operator):
+    bl_idname = "origa.look_apply"
+    bl_label = "Use Look"
+    bl_description = "Apply this saved look to the selected sheets"
+    bl_options = {"REGISTER", "UNDO"}
+    name: StringProperty()
+
+    def execute(self, context):
+        vals = _load_looks().get(self.name)
+        if not vals:
+            return {"CANCELLED"}
+        for obj in context.selected_objects:
+            if obj.type == "MESH" and obj.origa.is_paper:
+                p = obj.origa
+                rest = {k: v for k, v in vals.items() if k not in ("wear", "edges") and hasattr(p, k)}
+                _set_many(p, rest)
+                _set_many(p, {"wear": vals.get("wear", 0.0)})
+                p.edges = vals.get("edges", "CLEAN")
+                build_sheet(obj, context.scene.frame_current)
+        return {"FINISHED"}
+
+
+class ORIGA_OT_look_delete(bpy.types.Operator):
+    bl_idname = "origa.look_delete"
+    bl_label = "Delete Look"
+    bl_description = "Remove this saved look"
+    name: StringProperty()
+
+    def execute(self, context):
+        data = _load_looks()
+        data.pop(self.name, None)
+        _save_looks(data)
+        return {"FINISHED"}
+
+
+# --------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------
 class ORIGA_PT_panel(bpy.types.Panel):
@@ -1177,15 +1945,20 @@ class ORIGA_PT_panel(bpy.types.Panel):
 
     def draw(self, context):
         lay = self.layout
+        wm = context.window_manager
+        lay.row(align=True).prop(wm, "origa_ui", expand=True)
         obj = context.active_object
         row = lay.row(align=True)
         row.operator_menu_enum("origa.add_sheet", "preset", text="Add Sheet", icon="ADD")
-        lay.operator("origa.money_rain", icon="PARTICLES")
+        row.operator("origa.money_rain", icon="PARTICLES")
         if obj is None or obj.type != "MESH":
             return
         p = obj.origa
         if not p.is_paper:
             lay.operator("origa.make_paper", icon="MESH_PLANE")
+            return
+        if wm.origa_ui == "SIMPLE":
+            _draw_picker(lay, context, p)
             return
 
         lay.operator_menu_enum("origa.apply_preset", "preset", text="Shape Preset", icon="PRESET")
@@ -1291,6 +2064,7 @@ class ORIGA_PT_panel(bpy.types.Panel):
             r.prop(p, "stack_gap")
             r.prop(p, "stack_jitter", text="Messy (0 = neat)")
             b.prop(p, "stack_flip")
+            b.prop(p, "stack_fan")
         b.prop(p, "band")
         if p.band:
             b.row(align=True).prop(p, "band_direction", expand=True)
@@ -1302,6 +2076,17 @@ class ORIGA_PT_panel(bpy.types.Panel):
             r.prop(p, "band_thickness")
             if p.band_count > 1:
                 b.prop(p, "band_spacing")
+            b.prop(p, "band_style")
+            b.row(align=True).prop(p, "band_shape", expand=True)
+            r = b.row(align=True)
+            r.prop(p, "band_wraps")
+            r.prop(p, "band_twist")
+            if p.band_wraps > 1:
+                r = b.row(align=True)
+                r.prop(p, "band_cross_len")
+                r.prop(p, "band_cross_pos")
+                b.prop(p, "band_turn_gap")
+            b.prop(p, "band_wobble")
 
         b = lay.box()
         b.label(text="Torn Edges", icon="MOD_EDGESPLIT")
@@ -1310,6 +2095,11 @@ class ORIGA_PT_panel(bpy.types.Panel):
             r = b.row(align=True)
             r.prop(p, "tear_detail")
             r.prop(p, "seed")
+
+        b = lay.box()
+        b.label(text="Wear & Edges", icon="BRUSH_DATA")
+        b.prop(p, "wear")
+        b.row(align=True).prop(p, "edges", expand=True)
 
         b = lay.box()
         b.label(text="Crumple", icon="FORCE_TURBULENCE")
@@ -1332,6 +2122,180 @@ class ORIGA_PT_panel(bpy.types.Panel):
             b.prop(context.scene.render, "use_lock_interface", text="Lock UI while rendering (needed)")
 
         lay.operator("origa.freeze", icon="FREEZE")
+
+
+def _draw_picker(lay, context, p):
+    wm = context.window_manager
+    box = lay.box()
+    box.row(align=True).prop(wm, "origa_cat", expand=True)
+    row = box.row(align=True)
+    c = row.column(align=True)
+    c.scale_y = 7.0
+    c.operator("origa.step_shape", text="", icon="TRIA_LEFT").step = -1
+    row.template_icon_view(wm, "origa_shape", show_labels=False, scale=7.0, scale_popup=5.0)
+    c = row.column(align=True)
+    c.scale_y = 7.0
+    c.operator("origa.step_shape", text="", icon="TRIA_RIGHT").step = 1
+    r = box.row()
+    r.alignment = "CENTER"
+    r.label(text=PRESETS.get(p.preset_key, ("Custom",))[0])
+    r = box.row(align=True)
+    r.prop(p, "size_preset", text="")
+    r.operator("origa.randomize", icon="FILE_REFRESH")
+
+
+def _simple(context):
+    return context.window_manager.origa_ui == "SIMPLE" and _active_paper(context) is not None
+
+
+def _main_slider(p):
+    if p.roll_amount > 0:
+        return "roll_amount", "Roll"
+    if p.fold_count > 0:
+        return "fold_angle", "Fold"
+    if p.arch_count > 0:
+        return "arch_height", "Arches"
+    if abs(p.lift_angle) > 0:
+        return "lift_angle", "Lift"
+    if abs(p.curl_end) > 0 or abs(p.edge_curl) > 0:
+        return ("curl_end", "Curl") if abs(p.curl_end) > 0 else ("edge_curl", "Curl")
+    if abs(p.wave_amount) > 0:
+        return "wave_amount", "Wave"
+    if p.crumple > 0:
+        return "crumple", "Crumple"
+    return None, None
+
+
+class _SimpleSub:
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Origa"
+    bl_parent_id = "ORIGA_PT_panel"
+
+    @classmethod
+    def poll(cls, context):
+        return _simple(context)
+
+
+class ORIGA_PT_s_look(_SimpleSub, bpy.types.Panel):
+    bl_label = "Look"
+
+    def draw(self, context):
+        p = context.active_object.origa
+        lay = self.layout
+        k, label = _main_slider(p)
+        if k:
+            lay.prop(p, k, text=label)
+        if p.stack_count > 1 or p.preset_key in ("STACK_ROLL", "STACK_FOLD", "BUNDLE", "FAN", "CARDS"):
+            lay.prop(p, "stack_count")
+            lay.prop(p, "stack_jitter", text="Messy")
+            if p.stack_fan:
+                lay.prop(p, "stack_fan")
+        lay.prop(p, "wear")
+        lay.label(text="Edges")
+        lay.row(align=True).prop(p, "edges", expand=True)
+
+
+class ORIGA_PT_s_band(_SimpleSub, bpy.types.Panel):
+    bl_label = "Band"
+
+    @classmethod
+    def poll(cls, context):
+        if not _simple(context):
+            return False
+        p = context.active_object.origa
+        return p.stack_count > 1 or p.band
+
+    def draw_header(self, context):
+        self.layout.prop(context.active_object.origa, "band", text="")
+
+    def draw(self, context):
+        p = context.active_object.origa
+        lay = self.layout
+        lay.enabled = p.band
+        g = lay.grid_flow(columns=2, even_columns=True, align=True)
+        for key in ("SINGLE", "WOUND", "CROSSED", "CORD", "STRAP"):
+            g.prop_enum(p, "band_style", key)
+        lay.prop(p, "band_position")
+        if p.band_style in ("WOUND", "CROSSED", "CORD"):
+            lay.prop(p, "band_cross_pos", text="Turn Crossing")
+
+
+class ORIGA_PT_s_many(_SimpleSub, bpy.types.Panel):
+    bl_label = "Many at Once"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        wm = context.window_manager
+        lay = self.layout
+        lay.row(align=True).prop(wm, "origa_many", expand=True)
+        if wm.origa_many == "PILE":
+            lay.prop(wm, "origa_pile_count")
+            lay.prop(wm, "origa_pile_spread")
+            lay.operator("origa.make_pile", icon="PARTICLES")
+        else:
+            lay.prop(wm, "origa_pack_count")
+            lay.operator("origa.pack", icon="MOD_ARRAY")
+
+
+class ORIGA_PT_s_motion(_SimpleSub, bpy.types.Panel):
+    bl_label = "Motion"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        p = context.active_object.origa
+        lay = self.layout
+        lay.prop(p, "flutter", text="Flutter", toggle=True)
+        if p.flutter:
+            lay.prop(p, "flutter_speed")
+        r = lay.row(align=True)
+        r.operator("origa.money_rain", text="Make It Rain", icon="PARTICLES")
+        r.operator("origa.money_gun", icon="FORCE_WIND")
+
+
+class ORIGA_PT_s_studio(_SimpleSub, bpy.types.Panel):
+    bl_label = "Studio"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        wm = context.window_manager
+        lay = self.layout
+        lay.prop(wm, "origa_backdrop")
+        lay.row(align=True).prop(wm, "origa_cam", expand=True)
+        lay.operator("origa.add_studio", icon="LIGHT_AREA")
+
+
+class ORIGA_PT_s_looks(_SimpleSub, bpy.types.Panel):
+    bl_label = "My Looks"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        lay = self.layout
+        looks = _load_looks()
+        col = lay.column(align=True)
+        for name in list(looks)[:12]:
+            r = col.row(align=True)
+            r.operator("origa.look_apply", text=name).name = name
+            r.operator("origa.look_delete", text="", icon="X").name = name
+        if not looks:
+            lay.label(text="No saved looks yet")
+        lay.operator("origa.look_save", icon="ADD")
+
+
+class ORIGA_PT_links(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Origa"
+    bl_parent_id = "ORIGA_PT_panel"
+    bl_label = "Links"
+    bl_options = {"HIDE_HEADER"}
+
+    def draw(self, context):
+        r = self.layout.row(align=True)
+        r.scale_y = 0.9
+        r.operator("wm.url_open", text="What's New").url = "https://extensions.blender.org/add-ons/origa/"
+        r.operator("wm.url_open", text="Tutorials").url = "https://github.com/iamkingsleey/Origa#how-it-works"
+        r.operator("wm.url_open", text="Suggest").url = "https://github.com/iamkingsleey/Origa/issues/new"
 
 
 def _convert_menu(self, context):
@@ -1385,13 +2349,52 @@ def _lock_for_render(scene):
 
 
 classes = (OrigaProps, ORIGA_OT_add, ORIGA_OT_preset, ORIGA_OT_make_paper,
-           ORIGA_OT_texture, ORIGA_OT_rain, ORIGA_OT_freeze, ORIGA_PT_panel)
+           ORIGA_OT_texture, ORIGA_OT_rain, ORIGA_OT_freeze,
+           ORIGA_OT_step_shape, ORIGA_OT_randomize, ORIGA_OT_pile, ORIGA_OT_pack, ORIGA_OT_money_gun,
+           ORIGA_OT_studio, ORIGA_OT_look_save, ORIGA_OT_look_apply, ORIGA_OT_look_delete,
+           ORIGA_PT_panel, ORIGA_PT_s_look, ORIGA_PT_s_band, ORIGA_PT_s_many, ORIGA_PT_s_motion,
+           ORIGA_PT_s_studio, ORIGA_PT_s_looks, ORIGA_PT_links)
+
+
+_WM_PROPS = dict(
+    origa_ui=EnumProperty(name="Mode", items=[("SIMPLE", "Simple", "The main controls"),
+                                              ("FULL", "Full", "Every setting")], default="SIMPLE"),
+    origa_cat=EnumProperty(name="Category", items=[(k, v[0], "") for k, v in CATEGORIES.items()],
+                           default="MONEY"),
+    origa_shape=EnumProperty(name="Shape", items=_shape_items, get=_shape_get, set=_shape_set),
+    origa_many=EnumProperty(name="Many", items=[("PILE", "Pile", "A messy heap"),
+                                                ("PACK", "Packed", "Neat rows and layers")], default="PILE"),
+    origa_pile_count=IntProperty(name="Count", default=40, min=2, max=500),
+    origa_pile_spread=FloatProperty(name="Spread", default=0.5, min=0.05, max=3.0),
+    origa_pack_count=IntProperty(name="Count", default=24, min=2, max=500),
+    origa_backdrop=bpy.props.FloatVectorProperty(name="Backdrop", subtype="COLOR", size=3, min=0, max=1,
+                                                 default=(0.85, 0.84, 0.82)),
+    origa_cam=EnumProperty(name="Camera", items=[("TOP", "Top", "Looking straight down"),
+                                                 ("HERO", "Hero", "Front, slightly above"),
+                                                 ("CLOSE", "Close-up", "Tight, from the side")],
+                           default="HERO"),
+)
+
+
+def _load_previews():
+    global _PREVIEWS
+    import os
+    import bpy.utils.previews as _pv
+    _PREVIEWS = _pv.new()
+    folder = os.path.join(os.path.dirname(__file__), "thumbs")
+    for key in PRESETS:
+        path = os.path.join(folder, f"{key}.png")
+        if os.path.exists(path):
+            _PREVIEWS.load(key, path, "IMAGE")
 
 
 def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Object.origa = PointerProperty(type=OrigaProps)
+    for k, prop in _WM_PROPS.items():
+        setattr(bpy.types.WindowManager, k, prop)
+    _load_previews()
     bpy.types.VIEW3D_MT_mesh_add.append(_add_menu)
     bpy.types.VIEW3D_MT_object_convert.append(_convert_menu)
     if _frame_handler not in bpy.app.handlers.frame_change_post:
@@ -1404,6 +2407,13 @@ def unregister():
     bpy.types.VIEW3D_MT_object_convert.remove(_convert_menu)
     bpy.types.VIEW3D_MT_mesh_add.remove(_add_menu)
     del bpy.types.Object.origa
+    global _PREVIEWS
+    for k in _WM_PROPS:
+        delattr(bpy.types.WindowManager, k)
+    if _PREVIEWS is not None:
+        import bpy.utils.previews as _pv
+        _pv.remove(_PREVIEWS)
+        _PREVIEWS = None
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
 
