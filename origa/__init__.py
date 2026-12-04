@@ -552,7 +552,7 @@ def _pick_rows(thetas, ds, L, max_angle, max_len, twist_rate):
 
 def build_sheet(obj, frame=None):
     p = obj.origa
-    if not p.is_paper or obj.type != "MESH":
+    if not p.is_paper or obj.type != "MESH" or p.is_member:
         return
 
     long_l, short_w = p.length, p.width
@@ -802,6 +802,9 @@ def _upd(self, context):
     if _SUSPEND:
         return
     obj = self.id_data
+    if self.is_member:
+        _group_propagate(obj)
+        return
     if self.flutter and context:
         _lock_for_render(context.scene)
     if self.size_preset != "CUSTOM":
@@ -1053,6 +1056,9 @@ class OrigaProps(bpy.types.PropertyGroup):
         default="CLEAN", update=_upd_edges)
     band_name: StringProperty(default="", options={"HIDDEN"})
     preset_key: StringProperty(default="FLAT", options={"HIDDEN"})
+    group: StringProperty(default="", options={"HIDDEN"})
+    is_member: BoolProperty(default=False, options={"HIDDEN"})
+    pile_src: StringProperty(default="", options={"HIDDEN"})
 
     # torn edges
     tear_depth: FloatProperty(name="Torn Edges", default=0.0, min=0.0, max=0.3, update=_upd,
@@ -1552,8 +1558,20 @@ def _reapply_macros(obj, key):
 
 
 def _use_shape(obj, key):
-    apply_preset(obj, key, bpy.context.scene.frame_current, with_size=True)
-    _reapply_macros(obj, key)
+    p = obj.origa
+    targets = _group_sources(p.group) if p.is_member else [obj]
+    for t in targets:
+        apply_preset(t, key, bpy.context.scene.frame_current, with_size=True)
+        _reapply_macros(t, key)
+    if p.is_member and targets:
+        vals = _shape_values(targets[0].origa)
+        by_name = {s.name: s for s in targets}
+        for m in _group_objs(p.group):
+            if m.origa.is_member:
+                _set_many(m.origa, vals)
+                src = by_name.get(m.origa.pile_src)
+                if src is not None and bool(m.children) != bool(src.children):
+                    _sync_children(m, src)
 
 
 def _shape_set(self, value):
@@ -1606,16 +1624,84 @@ class ORIGA_OT_randomize(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _copy_with_children(obj, col):
-    new = obj.copy()                      # shares the mesh: edits to the original show up here
+# ---- groups: copies that follow a few live "source" sheets ----
+_GROUP_SKIP = {"rna_type", "name", "is_paper", "band_name", "bend_len", "group", "is_member",
+               "pile_src", "seed", "band_cross_pos"}
+
+
+def _new_group_id():
+    return "g%08x" % random.getrandbits(32)
+
+
+def _group_objs(g):
+    return [o for o in bpy.data.objects if o.type == "MESH" and o.origa.group == g]
+
+
+def _group_sources(g):
+    return [o for o in _group_objs(g) if not o.origa.is_member and o.origa.is_paper]
+
+
+def _shape_values(p):
+    vals = {}
+    for prop in p.bl_rna.properties:
+        k = prop.identifier
+        if k in _GROUP_SKIP or prop.is_readonly:
+            continue
+        v = getattr(p, k)
+        if isinstance(v, (int, float, str, bool)):
+            vals[k] = v
+    return vals
+
+
+def _sync_children(member, src):
+    """Give a copy the same band/strap as its source."""
+    for ch in list(member.children):
+        bpy.data.objects.remove(ch)
+    col = member.users_collection[0] if member.users_collection else bpy.context.scene.collection
+    for ch in src.children:
+        c2 = ch.copy()
+        col.objects.link(c2)
+        c2.parent = member
+
+
+def _group_propagate(member):
+    """An edit on any copy goes to every source sheet of its group."""
+    g = member.origa.group
+    vals = _shape_values(member.origa)
+    frame = bpy.context.scene.frame_current
+    srcs = _group_sources(g)
+    for src in srcs:
+        _set_many(src.origa, vals)
+        build_sheet(src, frame)
+        if src.origa.edges != "CLEAN" or (src.data.materials and src.data.materials[0]
+                                          and src.data.materials[0].get("origa_src")):
+            _apply_edge_material(src)
+    by_name = {s.name: s for s in srcs}
+    for m in _group_objs(g):
+        if m.origa.is_member and m is not member:
+            _set_many(m.origa, vals)
+        if m.origa.is_member:
+            src = by_name.get(m.origa.pile_src)
+            if src is not None and bool(m.children) != bool(src.children):
+                _sync_children(m, src)
+
+
+def _copy_with_children(src, col, group=None):
+    """A copy that shares src's mesh and joins src's group, so it stays editable."""
+    new = src.copy()
     col.objects.link(new)
     global _SUSPEND
     _SUSPEND = True
-    new.origa.is_paper = False
+    if not src.origa.group:
+        src.origa.group = group or _new_group_id()
+    new.origa.group = src.origa.group
+    new.origa.is_member = True
+    new.origa.is_paper = True
+    new.origa.pile_src = src.name
     new.origa.flutter = False
     new.origa["band_name"] = ""
     _SUSPEND = False
-    for ch in obj.children:
+    for ch in src.children:
         c2 = ch.copy()
         col.objects.link(c2)
         c2.parent = new
@@ -1634,23 +1720,23 @@ def _make_variants(context, obj, n, rng):
     if parts is None:
         parts = bpy.data.collections.new("Origa Pile Parts")
         context.scene.collection.children.link(parts)
-    out = [obj]
-    for _ in range(max(0, n - 1)):
+    g = _new_group_id()
+    out = []
+    for i in range(max(1, n)):
         t = obj.copy()
         t.data = obj.data.copy()
         parts.objects.link(t)
         p = t.origa
-        _set_many(p, dict(seed=rng.randint(0, 9999), band_cross_pos=rng.random(),
-                          stack_jitter=min(1.0, p.stack_jitter + rng.uniform(0.0, 0.3))))
+        vals = dict(group=g, is_member=False, pile_src="", band_name="")
+        if i:
+            vals.update(seed=rng.randint(0, 9999), band_cross_pos=rng.random(),
+                        stack_jitter=min(1.0, p.stack_jitter + rng.uniform(0.0, 0.3)))
+        _set_many(p, vals)
         build_sheet(t, context.scene.frame_current)
         for ch in t.children:
             for c in list(ch.users_collection):
                 c.objects.unlink(ch)
             parts.objects.link(ch)
-        global _SUSPEND
-        _SUSPEND = True
-        t.origa.is_paper = False
-        _SUSPEND = False
         out.append(t)
     parts.hide_viewport = True
     parts.hide_render = True
@@ -1726,6 +1812,57 @@ def _settle(context, objs, floor_z, walls=None, frames=140):
         bpy.ops.rigidbody.world_remove()
 
 
+class ORIGA_OT_group_select(bpy.types.Operator):
+    bl_idname = "origa.group_select"
+    bl_label = "Select All"
+    bl_description = "Select every copy in this group"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        obj = context.active_object
+        if obj is None or not obj.origa.group:
+            return {"CANCELLED"}
+        for o in _group_objs(obj.origa.group):
+            if o.origa.is_member and o.visible_get():
+                o.select_set(True)
+        return {"FINISHED"}
+
+
+class ORIGA_OT_group_split(bpy.types.Operator):
+    bl_idname = "origa.group_split"
+    bl_label = "Separate Selected"
+    bl_description = ("Split the selected copies into their own group, so your edits change only them. "
+                      "Each keeps its own variation")
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        members = [o for o in context.selected_objects if o.type == "MESH" and o.origa.is_member]
+        if not members:
+            self.report({"ERROR"}, "Select some copies first")
+            return {"CANCELLED"}
+        g2 = _new_group_id()
+        made = {}
+        frame = context.scene.frame_current
+        for m in members:
+            src = bpy.data.objects.get(m.origa.pile_src)
+            if src is None:
+                continue
+            if src.name not in made:
+                ns = src.copy()
+                ns.data = src.data.copy()
+                for c in src.users_collection:
+                    c.objects.link(ns)
+                _set_many(ns.origa, dict(group=g2, band_name="", is_member=False))
+                build_sheet(ns, frame)
+                made[src.name] = ns
+            ns = made[src.name]
+            m.data = ns.data
+            _set_many(m.origa, dict(group=g2, pile_src=ns.name))
+            _sync_children(m, ns)
+        self.report({"INFO"}, f"{len(members)} copies now change on their own")
+        return {"FINISHED"}
+
+
 class ORIGA_OT_pile(bpy.types.Operator):
     bl_idname = "origa.make_pile"
     bl_label = "Make Pile"
@@ -1760,8 +1897,10 @@ class ORIGA_OT_pile(bpy.types.Operator):
         base = obj.matrix_world.translation.copy()
         floor_z = min((obj.matrix_world @ Vector(c)).z for c in obj.bound_box)
         if self.fill:
-            half = size * (0.55 + 0.12 * math.sqrt(self.count))
-            R = half * 0.85
+            # wide enough that the copies settle about two layers deep
+            foot = max(d.x * d.y, size * size * 0.25)
+            half = max(size * 0.6, math.sqrt(self.count * foot / 1.6) / 2)
+            R = half * 0.9
         else:
             half = None
             R = size * (0.6 + self.spread * 2.0)
@@ -1973,7 +2112,7 @@ class ORIGA_OT_studio(bpy.types.Operator):
 
 
 # ---- My Looks: saved slider settings you can reuse on any sheet ----
-_LOOK_SKIP = {"rna_type", "name", "is_paper", "band_name", "bend_len", "length", "width",
+_LOOK_SKIP = {"rna_type", "name", "is_paper", "band_name", "bend_len", "length", "width", "group", "is_member", "pile_src",
               "size_preset", "keep_shape", "flutter", "edges", "wear"}
 
 
@@ -2056,7 +2195,10 @@ class ORIGA_OT_look_apply(bpy.types.Operator):
                 _set_many(p, rest)
                 _set_many(p, {"wear": vals.get("wear", 0.0)})
                 p.edges = vals.get("edges", "CLEAN")
-                build_sheet(obj, context.scene.frame_current)
+                if p.is_member:
+                    _group_propagate(obj)
+                else:
+                    build_sheet(obj, context.scene.frame_current)
         return {"FINISHED"}
 
 
@@ -2096,6 +2238,17 @@ class ORIGA_PT_panel(bpy.types.Panel):
         if not p.is_paper:
             lay.operator("origa.make_paper", icon="MESH_PLANE")
             return
+        if p.is_member:
+            g = p.group
+            n = sum(1 for o in _group_objs(g) if o.origa.is_member)
+            k = sum(1 for o in context.selected_objects if o.type == "MESH" and o.origa.is_member)
+            b = lay.box()
+            b.label(text=f"One of {n} copies: edits change all of them", icon="LINKED")
+            r = b.row(align=True)
+            r.operator("origa.group_select", icon="RESTRICT_SELECT_OFF")
+            sub = r.row(align=True)
+            sub.enabled = 0 < k < n
+            sub.operator("origa.group_split", text=f"Separate Selected ({k})", icon="UNLINKED")
         if wm.origa_ui == "SIMPLE":
             _draw_picker(lay, context, p)
             return
@@ -2491,7 +2644,7 @@ def _lock_for_render(scene):
 
 classes = (OrigaProps, ORIGA_OT_add, ORIGA_OT_preset, ORIGA_OT_make_paper,
            ORIGA_OT_texture, ORIGA_OT_rain, ORIGA_OT_freeze,
-           ORIGA_OT_step_shape, ORIGA_OT_randomize, ORIGA_OT_pile, ORIGA_OT_pack, ORIGA_OT_money_gun,
+           ORIGA_OT_step_shape, ORIGA_OT_randomize, ORIGA_OT_group_select, ORIGA_OT_group_split, ORIGA_OT_pile, ORIGA_OT_pack, ORIGA_OT_money_gun,
            ORIGA_OT_studio, ORIGA_OT_look_save, ORIGA_OT_look_apply, ORIGA_OT_look_delete,
            ORIGA_PT_panel, ORIGA_PT_s_look, ORIGA_PT_s_band, ORIGA_PT_s_many, ORIGA_PT_s_motion,
            ORIGA_PT_s_studio, ORIGA_PT_s_looks, ORIGA_PT_links)
