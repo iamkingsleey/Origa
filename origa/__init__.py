@@ -1620,18 +1620,123 @@ def _new_collection(context, name):
     return col
 
 
+def _make_variants(context, obj, n, rng):
+    """A few versions of the sheet (new seed, messiness, band crossing), frozen."""
+    parts = bpy.data.collections.get("Origa Pile Parts")
+    if parts is None:
+        parts = bpy.data.collections.new("Origa Pile Parts")
+        context.scene.collection.children.link(parts)
+    out = [obj]
+    for _ in range(max(0, n - 1)):
+        t = obj.copy()
+        t.data = obj.data.copy()
+        parts.objects.link(t)
+        p = t.origa
+        _set_many(p, dict(seed=rng.randint(0, 9999), band_cross_pos=rng.random(),
+                          stack_jitter=min(1.0, p.stack_jitter + rng.uniform(0.0, 0.3))))
+        build_sheet(t, context.scene.frame_current)
+        for ch in t.children:
+            for c in list(ch.users_collection):
+                c.objects.unlink(ch)
+            parts.objects.link(ch)
+        global _SUSPEND
+        _SUSPEND = True
+        t.origa.is_paper = False
+        _SUSPEND = False
+        out.append(t)
+    parts.hide_viewport = True
+    parts.hide_render = True
+    return out
+
+
+def _settle(context, objs, floor_z, walls=None, frames=140):
+    """Drop the objects with rigid-body physics, keep where they land, remove the physics."""
+    scn = context.scene
+    added_world = scn.rigidbody_world is None
+    if added_world:
+        bpy.ops.rigidbody.world_add()
+    rbw = scn.rigidbody_world
+    old_coll = rbw.collection
+    helpers = []
+    size = max(max(o.dimensions) for o in objs)
+
+    def passive(name, loc, dims):
+        me = bpy.data.meshes.new(name)
+        hx, hy, hz = dims[0] / 2, dims[1] / 2, dims[2] / 2
+        v = [(x, y, z) for x in (-hx, hx) for y in (-hy, hy) for z in (-hz, hz)]
+        f = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+        me.from_pydata(v, [], f)
+        h = bpy.data.objects.new(name, me)
+        scn.collection.objects.link(h)
+        h.location = loc
+        helpers.append(h)
+        return h
+
+    ctr = sum((o.location for o in objs), Vector()) / len(objs)
+    t = size * 2.0                                   # solid blocks, so nothing slips through
+    passive("Origa Floor", (ctr.x, ctr.y, floor_z - t / 2), (size * 80, size * 80, t))
+    if walls:
+        hw, hgt = walls, size * 40
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            dims = (t, hw * 2 + 2 * t, hgt) if dx else (hw * 2 + 2 * t, t, hgt)
+            passive("Origa Wall", (ctr.x + dx * (hw + t / 2), ctr.y + dy * (hw + t / 2), floor_z + hgt / 2), dims)
+    for o in context.selected_objects:
+        o.select_set(False)
+    for h in helpers:
+        h.select_set(True)
+    context.view_layer.objects.active = helpers[0]
+    bpy.ops.rigidbody.objects_add(type="PASSIVE")
+    for h in helpers:
+        h.select_set(False)
+        h.rigid_body.collision_shape = "BOX"
+        h.rigid_body.friction = 0.9
+    for o in objs:
+        o.select_set(True)
+    context.view_layer.objects.active = objs[0]
+    bpy.ops.rigidbody.objects_add(type="ACTIVE")
+    for o in objs:
+        rb = o.rigid_body
+        rb.collision_shape = "CONVEX_HULL"
+        rb.friction = 0.85
+        rb.restitution = 0.0
+        rb.linear_damping = 0.35
+        rb.angular_damping = 0.5
+        rb.collision_margin = 0.0
+    f0 = scn.frame_current
+    rbw.point_cache.frame_start = f0
+    rbw.point_cache.frame_end = f0 + frames
+    for f in range(f0, f0 + frames + 1):
+        scn.frame_set(f)
+    bpy.ops.object.visual_transform_apply()
+    bpy.ops.rigidbody.objects_remove()
+    scn.frame_set(f0)
+    for h in helpers:
+        me = h.data
+        bpy.data.objects.remove(h)
+        bpy.data.meshes.remove(me)
+    if added_world:
+        bpy.ops.rigidbody.world_remove()
+
+
 class ORIGA_OT_pile(bpy.types.Operator):
     bl_idname = "origa.make_pile"
     bl_label = "Make Pile"
-    bl_description = "Heap copies of this sheet into a pile. The copies follow the original's shape"
+    bl_description = ("Drop copies of this sheet so they land on each other, like a heap of cash. "
+                      "Uses a few variations so no two look the same")
     bl_options = {"REGISTER", "UNDO"}
-    count: IntProperty(name="Count", default=40, min=2, max=500)
+    count: IntProperty(name="Count", default=40, min=2, max=400)
     spread: FloatProperty(name="Spread", default=0.5, min=0.05, max=3.0)
+    variety: IntProperty(name="Variations", default=4, min=1, max=8)
+    settle: BoolProperty(name="Settle with Physics", default=True,
+                         description="Let the copies fall and rest on each other instead of overlapping")
+    fill: BoolProperty(name="Fill a Box", default=False,
+                       description="Drop them inside invisible walls for a dense, wall-to-wall heap")
     seed: IntProperty(name="Seed", default=1)
 
     def invoke(self, context, event):
         wm = context.window_manager
         self.count, self.spread = wm.origa_pile_count, wm.origa_pile_spread
+        self.fill = wm.origa_many == "FILL"
         return self.execute(context)
 
     def execute(self, context):
@@ -1641,18 +1746,44 @@ class ORIGA_OT_pile(bpy.types.Operator):
             return {"CANCELLED"}
         rng = random.Random(self.seed)
         col = _new_collection(context, "Origa Pile")
+        variants = _make_variants(context, obj, self.variety, rng)
         d = obj.dimensions
-        size = max(d.x, d.y)
-        R = size * (0.6 + self.spread * 2.0)
-        H = max(d.z, size * 0.03) * math.sqrt(self.count) * 0.55
+        size = max(d.x, d.y, d.z)
         base = obj.matrix_world.translation.copy()
-        pts = sorted(((math.sqrt(rng.random()) * R, rng.uniform(0, math.tau)) for _ in range(self.count)),
-                     reverse=True)
-        for i, (r, a) in enumerate(pts):
-            new = _copy_with_children(obj, col)
-            z = H * (1.0 - r / R) ** 1.3 + rng.uniform(0, max(d.z, size * 0.02))
-            new.location = base + Vector((math.cos(a) * r, math.sin(a) * r, z))
-            new.rotation_euler = (rng.uniform(-0.18, 0.18), rng.uniform(-0.18, 0.18), rng.uniform(0, math.tau))
+        floor_z = min((obj.matrix_world @ Vector(c)).z for c in obj.bound_box)
+        if self.fill:
+            half = size * (0.55 + 0.12 * math.sqrt(self.count))
+            R = half * 0.85
+        else:
+            half = None
+            R = size * (0.6 + self.spread * 2.0)
+        copies = []
+        # drop points on a grid one sheet apart, so nothing starts inside anything else
+        cell = size * 1.05
+        n_side = max(1, int(2 * R / cell))
+        spots = [((ix + 0.5) * cell - n_side * cell / 2, (iy + 0.5) * cell - n_side * cell / 2)
+                 for ix in range(n_side) for iy in range(n_side)]
+        spots = [q for q in spots if self.fill or math.hypot(*q) <= R + cell * 0.5] or [(0.0, 0.0)]
+        for i in range(self.count):
+            new = _copy_with_children(rng.choice(variants), col)
+            if self.settle:
+                layer, k = divmod(i, len(spots))
+                if k == 0:
+                    rng.shuffle(spots)
+                sx, sy = spots[k]
+                j = cell * 0.08
+                new.location = base + Vector((sx + rng.uniform(-j, j), sy + rng.uniform(-j, j), 0))
+                new.location.z = floor_z + cell * (0.7 + layer)
+                new.rotation_euler = (rng.uniform(0, math.tau), rng.uniform(0, math.tau), rng.uniform(0, math.tau))
+            else:
+                r, a = math.sqrt(rng.random()) * R, rng.uniform(0, math.tau)
+                H = max(d.z, size * 0.03) * math.sqrt(self.count) * 0.55
+                new.location = base + Vector((math.cos(a) * r, math.sin(a) * r, H * (1.0 - r / R) ** 1.3))
+                new.rotation_euler = (rng.uniform(-0.18, 0.18), rng.uniform(-0.18, 0.18), rng.uniform(0, math.tau))
+            copies.append(new)
+        if self.settle:
+            context.view_layer.update()
+            _settle(context, copies, floor_z, walls=half)
         return {"FINISHED"}
 
 
@@ -2229,10 +2360,12 @@ class ORIGA_PT_s_many(_SimpleSub, bpy.types.Panel):
         wm = context.window_manager
         lay = self.layout
         lay.row(align=True).prop(wm, "origa_many", expand=True)
-        if wm.origa_many == "PILE":
+        if wm.origa_many in ("PILE", "FILL"):
             lay.prop(wm, "origa_pile_count")
-            lay.prop(wm, "origa_pile_spread")
-            lay.operator("origa.make_pile", icon="PARTICLES")
+            if wm.origa_many == "PILE":
+                lay.prop(wm, "origa_pile_spread")
+            lay.operator("origa.make_pile", text="Fill" if wm.origa_many == "FILL" else "Make Pile",
+                         icon="PARTICLES")
         else:
             lay.prop(wm, "origa_pack_count")
             lay.operator("origa.pack", icon="MOD_ARRAY")
@@ -2362,7 +2495,8 @@ _WM_PROPS = dict(
     origa_cat=EnumProperty(name="Category", items=[(k, v[0], "") for k, v in CATEGORIES.items()],
                            default="MONEY"),
     origa_shape=EnumProperty(name="Shape", items=_shape_items, get=_shape_get, set=_shape_set),
-    origa_many=EnumProperty(name="Many", items=[("PILE", "Pile", "A messy heap"),
+    origa_many=EnumProperty(name="Many", items=[("PILE", "Pile", "A heap that settles with physics"),
+                                                ("FILL", "Fill", "A dense, wall-to-wall heap"),
                                                 ("PACK", "Packed", "Neat rows and layers")], default="PILE"),
     origa_pile_count=IntProperty(name="Count", default=40, min=2, max=500),
     origa_pile_spread=FloatProperty(name="Spread", default=0.5, min=0.05, max=3.0),
