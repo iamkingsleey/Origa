@@ -11,7 +11,7 @@
 bl_info = {
     "name": "Origa",
     "author": "Kingsley Mkpandiok",
-    "version": (0, 8, 1),
+    "version": (0, 8, 2),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Origa  |  Add > Mesh > Paper Sheet",
     "description": "Turn a plane mesh into paper: fold, roll, curl, arch, wave, crumple. Made for money: banknote sizes, flying & rolled cash, Money Rain",
@@ -43,6 +43,7 @@ SIZES = {
     "KES":    ("Kenyan Shilling", 157.0, 76.0),
     "ZAR":    ("Rand",         150.0, 70.0),
     "INR":    ("Rupee",        150.0, 66.0),
+    "CNY":    ("Chinese Yuan", 155.0, 77.0),
     "A4":     ("A4 Paper",     297.0, 210.0),
     "SQUARE": ("Square",       150.0, 150.0),
     "RECEIPT": ("Receipt",     240.0, 80.0),
