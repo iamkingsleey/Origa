@@ -407,8 +407,10 @@ def _band_loop_across(layers_xyz, ny, rows, frac, margin):
                 c = lay[(i + 1) * (ny + 1) + j]
                 if (a[0] - xb) * (c[0] - xb) <= 0 and abs(c[0] - a[0]) > 1e-9:
                     t = (xb - a[0]) / (c[0] - a[0])
-                    pts.append((round(a[1] + (c[1] - a[1]) * t, 6),
-                                round(a[2] + (c[2] - a[2]) * t, 6)))
+                    y_, z_ = a[1] + (c[1] - a[1]) * t, a[2] + (c[2] - a[2]) * t
+                    # a hair of thickness, so a single flat sheet still has an outline
+                    pts.append((round(y_, 6), round(z_ + 1e-5, 6)))
+                    pts.append((round(y_, 6), round(z_ - 1e-5, 6)))
     return _round_loop(_hull2d(pts), margin), xb
 
 
@@ -423,7 +425,9 @@ def _band_loop_along(layers_xyz, ny, rows, frac, margin):
         for i in range(rows):
             a = lay[i * (ny + 1) + j0]
             c = lay[i * (ny + 1) + j1]
-            pts.append((round(a[0] + (c[0] - a[0]) * t, 6), round(a[2] + (c[2] - a[2]) * t, 6)))
+            x_, z_ = a[0] + (c[0] - a[0]) * t, a[2] + (c[2] - a[2]) * t
+            pts.append((round(x_, 6), round(z_ + 1e-5, 6)))
+            pts.append((round(x_, 6), round(z_ - 1e-5, 6)))
             ys.append(a[1] + (c[1] - a[1]) * t)
     return _round_loop(_hull2d(pts), margin), sum(ys) / len(ys)
 
@@ -474,6 +478,10 @@ def _sync_band(obj, layers_xyz, ny, rows, L, W, swap):
     n = max(1, p.band_count)
     wraps = max(1, p.band_wraps)
     across = p.band_direction == "WIDTH"
+    if p.band_style == "STRAP":
+        # a paper strap follows the paper: round a roll or fold, across a flat stack
+        curled = p.roll_amount > 0.05 or (p.fold_count > 0 and p.fold_angle > 30)
+        across = not curled
     bw = p.band_width * (L if across else W)
     if across:
         def to3d(u, v, lat):
@@ -855,7 +863,7 @@ BAND_STYLES = {
     "CORD":    dict(band_shape="ROUND", band_wraps=3, band_twist=0, band_cross_len=0.0, band_wobble=0.6,
                     band_width=0.012, band_turn_gap=0.0),
     "STRAP":   dict(band_shape="FLAT", band_wraps=1, band_twist=0, band_cross_len=0.0, band_wobble=0.0,
-                    band_width=0.34, band_turn_gap=0.5, band_count=1, band_direction="WIDTH"),
+                    band_width=0.34, band_turn_gap=0.5, band_count=1),
 }
 
 
