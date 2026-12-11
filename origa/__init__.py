@@ -11,7 +11,7 @@
 bl_info = {
     "name": "Origa",
     "author": "Kingsley Mkpandiok",
-    "version": (0, 8, 2),
+    "version": (0, 8, 3),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Origa  |  Add > Mesh > Paper Sheet",
     "description": "Turn a plane mesh into paper: fold, roll, curl, arch, wave, crumple. Made for money: banknote sizes, flying & rolled cash, Money Rain",
@@ -1511,7 +1511,7 @@ def _apply_edge_material(obj):
 
 
 # --------------------------------------------------------------------------
-# Simple mode: shape picker, Random, Many at Once, Motion, Studio, My Looks
+# Simple mode: shape picker, Random, Many at Once, Motion, My Looks
 # --------------------------------------------------------------------------
 _PREVIEWS = None
 _PNUM = {k: i for i, k in enumerate(PRESETS)}
@@ -2069,90 +2069,6 @@ class ORIGA_OT_money_gun(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _look_at(obj, target):
-    obj.rotation_euler = (target - obj.location).to_track_quat("-Z", "Y").to_euler()
-
-
-class ORIGA_OT_studio(bpy.types.Operator):
-    bl_idname = "origa.add_studio"
-    bl_label = "Add Studio"
-    bl_description = "Add a curved backdrop, soft lights and a camera framed on the selected sheet"
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        wm = context.window_manager
-        obj = context.active_object
-        if obj is None:
-            self.report({"ERROR"}, "Select the object to shoot")
-            return {"CANCELLED"}
-        pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
-        for ch in obj.children:
-            pts += [ch.matrix_world @ Vector(c) for c in ch.bound_box]
-        lo = Vector((min(q.x for q in pts), min(q.y for q in pts), min(q.z for q in pts)))
-        hi = Vector((max(q.x for q in pts), max(q.y for q in pts), max(q.z for q in pts)))
-        ctr = (lo + hi) / 2
-        R = max((hi - lo).length / 2, 1e-3)
-        old = bpy.data.collections.get("Origa Studio")
-        if old is not None:
-            for o in list(old.objects):
-                bpy.data.objects.remove(o)
-            bpy.data.collections.remove(old)
-        col = _new_collection(context, "Origa Studio")
-        # backdrop: floor sweeping up into a wall behind the subject
-        floor_z = lo.z - R * 0.02
-        D, Rc, Hh, Wd = R * 6, R * 2.5, R * 6, R * 14
-        prof = [(-D, 0.0)]
-        for k in range(13):
-            a = k / 12 * math.pi / 2
-            prof.append((R * 1.5 + Rc * math.sin(a), Rc * (1 - math.cos(a))))
-        prof.append((R * 1.5 + Rc, Hh))
-        verts, faces = [], []
-        for x in (-Wd / 2, Wd / 2):
-            for (y, z) in prof:
-                verts.append((ctr.x + x, ctr.y + y, floor_z + z))
-        n = len(prof)
-        for k in range(n - 1):
-            faces.append((k, k + 1, n + k + 1, n + k))
-        me = bpy.data.meshes.new("Origa Backdrop")
-        me.from_pydata(verts, [], faces)
-        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
-        bd = bpy.data.objects.new("Origa Backdrop", me)
-        col.objects.link(bd)
-        mat = bpy.data.materials.get("Origa Backdrop") or bpy.data.materials.new("Origa Backdrop")
-        mat.use_nodes = True
-        b = next((nd for nd in mat.node_tree.nodes if nd.type == "BSDF_PRINCIPLED"), None)
-        c = (*wm.origa_backdrop, 1.0)
-        if b:
-            b.inputs["Base Color"].default_value = c
-            b.inputs["Roughness"].default_value = 0.65
-        mat.diffuse_color = c
-        me.materials.append(mat)
-        # lights
-        for name, pos, power, size in (("Key", (-3, -3, 4), 220, 3), ("Fill", (4, -2, 2), 60, 4),
-                                       ("Rim", (0, 4, 4), 110, 2.5)):
-            ld = bpy.data.lights.new(f"Origa {name}", "AREA")
-            ld.energy = power * R * R
-            ld.size = size * R
-            lo_ = bpy.data.objects.new(f"Origa {name}", ld)
-            col.objects.link(lo_)
-            lo_.location = ctr + Vector(pos) * R
-            _look_at(lo_, ctr)
-        # camera
-        cd = bpy.data.cameras.new("Origa Camera")
-        cam = bpy.data.objects.new("Origa Camera", cd)
-        col.objects.link(cam)
-        shot = wm.origa_cam
-        if shot == "TOP":
-            cam.location, cd.lens = ctr + Vector((0, -0.01, 7.5)) * R, 50
-        elif shot == "CLOSE":
-            cam.location, cd.lens = ctr + Vector((1.4, -2.8, 1.1)) * R, 70
-        else:
-            cam.location, cd.lens = ctr + Vector((0, -5.5, 2.2)) * R, 50
-        _look_at(cam, ctr)
-        context.scene.camera = cam
-        return {"FINISHED"}
-
-
 # ---- My Looks: saved slider settings you can reuse on any sheet ----
 _LOOK_SKIP = {"rna_type", "name", "is_paper", "band_name", "bend_len", "length", "width", "group", "is_member", "pile_src",
               "size_preset", "keep_shape", "flutter", "edges", "wear"}
@@ -2594,18 +2510,6 @@ class ORIGA_PT_s_motion(_SimpleSub, bpy.types.Panel):
         r.operator("origa.money_gun", icon="FORCE_WIND")
 
 
-class ORIGA_PT_s_studio(_SimpleSub, bpy.types.Panel):
-    bl_label = "Studio"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        wm = context.window_manager
-        lay = self.layout
-        lay.prop(wm, "origa_backdrop")
-        lay.row(align=True).prop(wm, "origa_cam", expand=True)
-        lay.operator("origa.add_studio", icon="LIGHT_AREA")
-
-
 class ORIGA_PT_s_looks(_SimpleSub, bpy.types.Panel):
     bl_label = "My Looks"
     bl_options = {"DEFAULT_CLOSED"}
@@ -2692,9 +2596,9 @@ def _lock_for_render(scene):
 classes = (OrigaProps, ORIGA_OT_add, ORIGA_OT_preset, ORIGA_OT_make_paper,
            ORIGA_OT_texture, ORIGA_OT_rain, ORIGA_OT_freeze,
            ORIGA_OT_step_shape, ORIGA_OT_randomize, ORIGA_OT_group_select, ORIGA_OT_group_split, ORIGA_OT_make_editable, ORIGA_OT_pile, ORIGA_OT_pack, ORIGA_OT_money_gun,
-           ORIGA_OT_studio, ORIGA_OT_look_save, ORIGA_OT_look_apply, ORIGA_OT_look_delete,
+           ORIGA_OT_look_save, ORIGA_OT_look_apply, ORIGA_OT_look_delete,
            ORIGA_PT_panel, ORIGA_PT_s_look, ORIGA_PT_s_band, ORIGA_PT_s_many, ORIGA_PT_s_motion,
-           ORIGA_PT_s_studio, ORIGA_PT_s_looks, ORIGA_PT_links)
+           ORIGA_PT_s_looks, ORIGA_PT_links)
 
 
 _WM_PROPS = dict(
@@ -2709,12 +2613,6 @@ _WM_PROPS = dict(
     origa_pile_count=IntProperty(name="Count", default=40, min=2, max=500),
     origa_pile_spread=FloatProperty(name="Spread", default=0.5, min=0.05, max=3.0),
     origa_pack_count=IntProperty(name="Count", default=24, min=2, max=500),
-    origa_backdrop=bpy.props.FloatVectorProperty(name="Backdrop", subtype="COLOR", size=3, min=0, max=1,
-                                                 default=(0.85, 0.84, 0.82)),
-    origa_cam=EnumProperty(name="Camera", items=[("TOP", "Top", "Looking straight down"),
-                                                 ("HERO", "Hero", "Front, slightly above"),
-                                                 ("CLOSE", "Close-up", "Tight, from the side")],
-                           default="HERO"),
 )
 
 
