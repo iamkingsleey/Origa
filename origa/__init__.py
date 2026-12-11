@@ -11,7 +11,7 @@
 bl_info = {
     "name": "Origa",
     "author": "Kingsley Mkpandiok",
-    "version": (0, 8, 3),
+    "version": (0, 8, 4),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Origa  |  Add > Mesh > Paper Sheet",
     "description": "Turn a plane mesh into paper: fold, roll, curl, arch, wave, crumple. Made for money: banknote sizes, flying & rolled cash, Money Rain",
@@ -1511,7 +1511,7 @@ def _apply_edge_material(obj):
 
 
 # --------------------------------------------------------------------------
-# Simple mode: shape picker, Random, Many at Once, Motion, My Looks
+# Simple mode: shape picker, Random, Many at Once, Motion, Studio, My Looks
 # --------------------------------------------------------------------------
 _PREVIEWS = None
 _PNUM = {k: i for i, k in enumerate(PRESETS)}
@@ -2069,6 +2069,267 @@ class ORIGA_OT_money_gun(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# ---- Animation presets: Roll Up / Unroll, Fold Open / Shut, Fan Open, Falling Bill ----
+ANIMS = [("ROLL_UP", "Roll Up", "The note rolls itself up from one end"),
+         ("UNROLL", "Unroll", "The roll unrolls across the table"),
+         ("FOLD_OPEN", "Fold Open", "A folded note opens up"),
+         ("FOLD_SHUT", "Fold Shut", "A flat note folds shut"),
+         ("FAN_OPEN", "Fan Open", "A stack spreads into a hand of notes"),
+         ("FALL", "Falling Bill", "Glides and tumbles down like real paper, landing where it is now")]
+EASES = [("SMOOTH", "Smooth", "Ease in and out"),
+         ("SNAPPY", "Snappy", "Quick, with a little overshoot at the end"),
+         ("LINEAR", "Linear", "Constant speed")]
+
+
+def _anim_targets(context):
+    """(sheets whose sliders animate, objects that move). For a group: its sources and its copies."""
+    obj = _active_paper(context)
+    if obj is None:
+        return [], []
+    if obj.origa.is_member:
+        g = obj.origa.group
+        return _group_sources(g), [o for o in _group_objs(g) if o.origa.is_member]
+    sel = [o for o in context.selected_objects
+           if o.type == "MESH" and o.origa.is_paper and not o.origa.is_member] or [obj]
+    return sel, sel
+
+
+def _ease_curves(obj, prefixes, ease, loop):
+    ad = obj.animation_data
+    if not ad or not ad.action:
+        return
+    for fc in _fcurves(ad.action):
+        if not any(fc.data_path.startswith(px) for px in prefixes):
+            continue
+        for kp in fc.keyframe_points:
+            if ease == "LINEAR":
+                kp.interpolation = "LINEAR"
+            elif ease == "SNAPPY":
+                kp.interpolation = "BACK"
+                kp.easing = "EASE_OUT"
+                kp.back = 1.3
+            else:
+                kp.interpolation = "BEZIER"
+                kp.handle_left_type = kp.handle_right_type = "AUTO_CLAMPED"
+        fc.update()
+        if loop and not any(m.type == "CYCLES" for m in fc.modifiers):
+            fc.modifiers.new("CYCLES")
+
+
+def _key_values(obj, path, a, b, f0, length, loop):
+    p = obj.origa
+    for val, fr in ([(a, f0), (b, f0 + length), (a, f0 + 2 * length)] if loop else [(a, f0), (b, f0 + length)]):
+        _set_many(p, {path: val})
+        p.keyframe_insert(path, frame=fr)
+
+
+class ORIGA_OT_animate(bpy.types.Operator):
+    bl_idname = "origa.animate"
+    bl_label = "Add Animation"
+    bl_description = ("Animate the selected sheets, starting at the current frame. "
+                      "On a pile, every copy moves, a few frames apart")
+    bl_options = {"REGISTER", "UNDO"}
+    kind: EnumProperty(name="Animation", items=ANIMS, default="ROLL_UP")
+    length: IntProperty(name="Frames", default=48, min=4, max=2000)
+    ease: EnumProperty(name="Easing", items=EASES, default="SMOOTH")
+    loop: BoolProperty(name="Loop", default=False, description="Play forward and back, over and over")
+    stagger: IntProperty(name="Stagger", default=4, min=0, max=200,
+                         description="Frames between one sheet (or copy) starting and the next")
+
+    def execute(self, context):
+        # settings not passed in come from the panel
+        wm = context.window_manager
+        for k, w in (("kind", "origa_anim"), ("length", "origa_anim_len"), ("ease", "origa_anim_ease"),
+                     ("loop", "origa_anim_loop"), ("stagger", "origa_anim_stagger")):
+            if not self.properties.is_property_set(k):
+                setattr(self, k, getattr(wm, w))
+        sheets, movers = _anim_targets(context)
+        if not sheets:
+            self.report({"ERROR"}, "Select an Origa sheet")
+            return {"CANCELLED"}
+        scn = context.scene
+        f0 = scn.frame_current
+        L = self.length
+        end = f0
+        if self.kind == "FALL":
+            for i, o in enumerate(sorted(movers, key=lambda x: x.name)):
+                end = max(end, self._fall(o, f0 + i * self.stagger, L, i))
+        else:
+            for i, t in enumerate(sorted(sheets, key=lambda x: x.name)):
+                s = f0 + i * self.stagger
+                p = t.origa
+                if self.kind in ("ROLL_UP", "UNROLL"):
+                    r = p.roll_amount if p.roll_amount > 0.05 else 1.0
+                    a, b = (0.0, r) if self.kind == "ROLL_UP" else (r, 0.0)
+                    _key_values(t, "roll_amount", a, b, s, L, self.loop)
+                    path = "origa.roll_amount"
+                elif self.kind in ("FOLD_OPEN", "FOLD_SHUT"):
+                    if p.fold_count == 0:
+                        _set_many(p, {"fold_count": 1})
+                    shut = p.fold_angle if p.fold_angle > 90 else 172.0
+                    a, b = (shut, 6.0) if self.kind == "FOLD_OPEN" else (6.0, shut)
+                    _key_values(t, "fold_angle", a, b, s, L, self.loop)
+                    path = "origa.fold_angle"
+                else:
+                    if p.stack_count < 2:
+                        _set_many(p, {"stack_count": 6})
+                    fan = p.stack_fan if abs(p.stack_fan) > 5 else 70.0
+                    _key_values(t, "stack_fan", 0.0, fan, s, L, self.loop)
+                    path = "origa.stack_fan"
+                _ease_curves(t, [path], self.ease, self.loop)
+                end = max(end, s + L * (2 if self.loop else 1))
+            _lock_for_render(scn)
+        scn.frame_end = max(scn.frame_end, end)
+        scn.frame_set(f0)
+        return {"FINISHED"}
+
+    def _fall(self, o, s, L, i):
+        """Side-to-side glide and tumble, landing exactly where the sheet is now."""
+        rng = random.Random(o.name)
+        rest_loc = o.location.copy()
+        rest_rot = Vector(o.rotation_euler)
+        size = max(max(o.dimensions), 1e-3)
+        H = size * 5.0
+        swings = rng.uniform(2.0, 3.2)
+        amp = size * rng.uniform(0.6, 0.9)
+        yaw = rng.uniform(-1.2, 1.2)
+        side = Vector((math.cos(rest_rot.z), math.sin(rest_rot.z), 0.0))
+        for step in range(0, L + 1, 2):
+            u = step / L
+            ph = 2 * math.pi * swings * u
+            fade = (1.0 - u) ** 0.6
+            drop = 1.0 - (u * u * (3 - 2 * u))
+            o.location = rest_loc + side * (amp * math.sin(ph) * fade) + Vector((0, 0, H * drop))
+            o.location.z += size * 0.25 * abs(math.cos(ph)) * fade      # glide lifts at each turn
+            o.rotation_euler = (rest_rot.x + 0.25 * math.sin(ph * 0.5) * fade,
+                                rest_rot.y + 0.65 * math.cos(ph) * fade,
+                                rest_rot.z + yaw * (1.0 - u))
+            o.keyframe_insert("location", frame=s + step)
+            o.keyframe_insert("rotation_euler", frame=s + step)
+        o.location, o.rotation_euler = rest_loc, rest_rot
+        o.keyframe_insert("location", frame=s + L)
+        o.keyframe_insert("rotation_euler", frame=s + L)
+        _ease_curves(o, ["location", "rotation_euler"], "LINEAR", False)
+        return s + L
+
+
+class ORIGA_OT_anim_clear(bpy.types.Operator):
+    bl_idname = "origa.anim_clear"
+    bl_label = "Clear Animation"
+    bl_description = "Remove all keyframes from the selected sheets (and, on a pile, from all its copies)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        sheets, movers = _anim_targets(context)
+        for o in set(sheets) | set(movers):
+            o.animation_data_clear()
+            if o.origa.is_paper and not o.origa.is_member:
+                build_sheet(o, context.scene.frame_current)
+        return {"FINISHED"}
+
+
+def _draw_anim(lay, context):
+    wm = context.window_manager
+    b = lay.box()
+    b.label(text="Animate", icon="ANIM")
+    b.prop(wm, "origa_anim", text="")
+    r = b.row(align=True)
+    r.prop(wm, "origa_anim_len")
+    if wm.origa_anim != "FALL":
+        r.prop(wm, "origa_anim_ease", text="")
+    r = b.row(align=True)
+    r.prop(wm, "origa_anim_stagger")
+    if wm.origa_anim != "FALL":
+        r.prop(wm, "origa_anim_loop", toggle=True)
+    r = b.row(align=True)
+    r.operator("origa.animate", icon="PLAY")
+    r.operator("origa.anim_clear", text="", icon="TRASH")
+
+
+def _look_at(obj, target):
+    obj.rotation_euler = (target - obj.location).to_track_quat("-Z", "Y").to_euler()
+
+
+class ORIGA_OT_studio(bpy.types.Operator):
+    bl_idname = "origa.add_studio"
+    bl_label = "Add Studio"
+    bl_description = "Add a curved backdrop, soft lights and a camera framed on the selected sheet"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        wm = context.window_manager
+        obj = context.active_object
+        if obj is None:
+            self.report({"ERROR"}, "Select the object to shoot")
+            return {"CANCELLED"}
+        pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        for ch in obj.children:
+            pts += [ch.matrix_world @ Vector(c) for c in ch.bound_box]
+        lo = Vector((min(q.x for q in pts), min(q.y for q in pts), min(q.z for q in pts)))
+        hi = Vector((max(q.x for q in pts), max(q.y for q in pts), max(q.z for q in pts)))
+        ctr = (lo + hi) / 2
+        R = max((hi - lo).length / 2, 1e-3)
+        old = bpy.data.collections.get("Origa Studio")
+        if old is not None:
+            for o in list(old.objects):
+                bpy.data.objects.remove(o)
+            bpy.data.collections.remove(old)
+        col = _new_collection(context, "Origa Studio")
+        # backdrop: floor sweeping up into a wall behind the subject
+        floor_z = lo.z - R * 0.02
+        D, Rc, Hh, Wd = R * 6, R * 2.5, R * 6, R * 14
+        prof = [(-D, 0.0)]
+        for k in range(13):
+            a = k / 12 * math.pi / 2
+            prof.append((R * 1.5 + Rc * math.sin(a), Rc * (1 - math.cos(a))))
+        prof.append((R * 1.5 + Rc, Hh))
+        verts, faces = [], []
+        for x in (-Wd / 2, Wd / 2):
+            for (y, z) in prof:
+                verts.append((ctr.x + x, ctr.y + y, floor_z + z))
+        n = len(prof)
+        for k in range(n - 1):
+            faces.append((k, k + 1, n + k + 1, n + k))
+        me = bpy.data.meshes.new("Origa Backdrop")
+        me.from_pydata(verts, [], faces)
+        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+        bd = bpy.data.objects.new("Origa Backdrop", me)
+        col.objects.link(bd)
+        mat = bpy.data.materials.get("Origa Backdrop") or bpy.data.materials.new("Origa Backdrop")
+        mat.use_nodes = True
+        b = next((nd for nd in mat.node_tree.nodes if nd.type == "BSDF_PRINCIPLED"), None)
+        c = (*wm.origa_backdrop, 1.0)
+        if b:
+            b.inputs["Base Color"].default_value = c
+            b.inputs["Roughness"].default_value = 0.65
+        mat.diffuse_color = c
+        me.materials.append(mat)
+        # lights
+        for name, pos, power, size in (("Key", (-3, -3, 4), 220, 3), ("Fill", (4, -2, 2), 60, 4),
+                                       ("Rim", (0, 4, 4), 110, 2.5)):
+            ld = bpy.data.lights.new(f"Origa {name}", "AREA")
+            ld.energy = power * R * R
+            ld.size = size * R
+            lo_ = bpy.data.objects.new(f"Origa {name}", ld)
+            col.objects.link(lo_)
+            lo_.location = ctr + Vector(pos) * R
+            _look_at(lo_, ctr)
+        # camera
+        cd = bpy.data.cameras.new("Origa Camera")
+        cam = bpy.data.objects.new("Origa Camera", cd)
+        col.objects.link(cam)
+        shot = wm.origa_cam
+        if shot == "TOP":
+            cam.location, cd.lens = ctr + Vector((0, -0.01, 7.5)) * R, 50
+        elif shot == "CLOSE":
+            cam.location, cd.lens = ctr + Vector((1.4, -2.8, 1.1)) * R, 70
+        else:
+            cam.location, cd.lens = ctr + Vector((0, -5.5, 2.2)) * R, 50
+        _look_at(cam, ctr)
+        context.scene.camera = cam
+        return {"FINISHED"}
+
+
 # ---- My Looks: saved slider settings you can reuse on any sheet ----
 _LOOK_SKIP = {"rna_type", "name", "is_paper", "band_name", "bend_len", "length", "width", "group", "is_member", "pile_src",
               "size_preset", "keep_shape", "flutter", "edges", "wear"}
@@ -2375,6 +2636,7 @@ class ORIGA_PT_panel(bpy.types.Panel):
         b.label(text="Tip: every slider can be keyframed (I key).", icon="INFO")
         if p.flutter or _has_origa_keys(obj):
             b.prop(context.scene.render, "use_lock_interface", text="Lock UI while rendering (needed)")
+        _draw_anim(lay, context)
 
         lay.operator("origa.freeze", icon="FREEZE")
 
@@ -2508,6 +2770,19 @@ class ORIGA_PT_s_motion(_SimpleSub, bpy.types.Panel):
         r = lay.row(align=True)
         r.operator("origa.money_rain", text="Make It Rain", icon="PARTICLES")
         r.operator("origa.money_gun", icon="FORCE_WIND")
+        _draw_anim(lay, context)
+
+
+class ORIGA_PT_s_studio(_SimpleSub, bpy.types.Panel):
+    bl_label = "Studio"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        wm = context.window_manager
+        lay = self.layout
+        lay.prop(wm, "origa_backdrop")
+        lay.row(align=True).prop(wm, "origa_cam", expand=True)
+        lay.operator("origa.add_studio", icon="LIGHT_AREA")
 
 
 class ORIGA_PT_s_looks(_SimpleSub, bpy.types.Panel):
@@ -2583,7 +2858,22 @@ def _frame_handler(scene, depsgraph=None):
     f = scene.frame_current
     for obj in scene.objects:
         p = obj.origa
-        if p.is_paper and (p.flutter or _has_origa_keys(obj)):
+        if not p.is_paper or p.is_member:
+            continue
+        keyed = _has_origa_keys(obj)
+        if keyed:
+            # read the keys ourselves: hidden pile sources are not animated by Blender
+            vals = {}
+            for fc in _fcurves(obj.animation_data.action):
+                if fc.data_path.startswith("origa."):
+                    k = fc.data_path[6:]
+                    if hasattr(p, k) and not fc.mute:
+                        v = fc.evaluate(f)
+                        cur = getattr(p, k)
+                        vals[k] = int(round(v)) if isinstance(cur, int) and not isinstance(cur, bool) else v
+            if vals:
+                _set_many(p, vals)
+        if p.flutter or keyed:
             build_sheet(obj, f)
 
 
@@ -2595,10 +2885,10 @@ def _lock_for_render(scene):
 
 classes = (OrigaProps, ORIGA_OT_add, ORIGA_OT_preset, ORIGA_OT_make_paper,
            ORIGA_OT_texture, ORIGA_OT_rain, ORIGA_OT_freeze,
-           ORIGA_OT_step_shape, ORIGA_OT_randomize, ORIGA_OT_group_select, ORIGA_OT_group_split, ORIGA_OT_make_editable, ORIGA_OT_pile, ORIGA_OT_pack, ORIGA_OT_money_gun,
-           ORIGA_OT_look_save, ORIGA_OT_look_apply, ORIGA_OT_look_delete,
+           ORIGA_OT_step_shape, ORIGA_OT_randomize, ORIGA_OT_group_select, ORIGA_OT_group_split, ORIGA_OT_make_editable, ORIGA_OT_pile, ORIGA_OT_pack, ORIGA_OT_money_gun, ORIGA_OT_animate, ORIGA_OT_anim_clear,
+           ORIGA_OT_studio, ORIGA_OT_look_save, ORIGA_OT_look_apply, ORIGA_OT_look_delete,
            ORIGA_PT_panel, ORIGA_PT_s_look, ORIGA_PT_s_band, ORIGA_PT_s_many, ORIGA_PT_s_motion,
-           ORIGA_PT_s_looks, ORIGA_PT_links)
+           ORIGA_PT_s_studio, ORIGA_PT_s_looks, ORIGA_PT_links)
 
 
 _WM_PROPS = dict(
@@ -2610,9 +2900,21 @@ _WM_PROPS = dict(
     origa_many=EnumProperty(name="Many", items=[("PILE", "Pile", "A heap that settles with physics"),
                                                 ("FILL", "Fill", "A dense, wall-to-wall heap"),
                                                 ("PACK", "Packed", "Neat rows and layers")], default="PILE"),
+    origa_anim=EnumProperty(name="Animation", items=ANIMS, default="ROLL_UP"),
+    origa_anim_len=IntProperty(name="Frames", default=48, min=4, max=2000),
+    origa_anim_ease=EnumProperty(name="Easing", items=EASES, default="SMOOTH"),
+    origa_anim_loop=BoolProperty(name="Loop", default=False, description="Play forward and back, over and over"),
+    origa_anim_stagger=IntProperty(name="Stagger", default=4, min=0, max=200,
+                                   description="Frames between one sheet (or copy) starting and the next"),
     origa_pile_count=IntProperty(name="Count", default=40, min=2, max=500),
     origa_pile_spread=FloatProperty(name="Spread", default=0.5, min=0.05, max=3.0),
     origa_pack_count=IntProperty(name="Count", default=24, min=2, max=500),
+    origa_backdrop=bpy.props.FloatVectorProperty(name="Backdrop", subtype="COLOR", size=3, min=0, max=1,
+                                                 default=(0.85, 0.84, 0.82)),
+    origa_cam=EnumProperty(name="Camera", items=[("TOP", "Top", "Looking straight down"),
+                                                 ("HERO", "Hero", "Front, slightly above"),
+                                                 ("CLOSE", "Close-up", "Tight, from the side")],
+                           default="HERO"),
 )
 
 
